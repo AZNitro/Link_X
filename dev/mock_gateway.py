@@ -28,9 +28,20 @@ def decide(body):
             if m["role"] != "tool": break
             results.insert(0, m.get("content") or "")
         return {"text": "好了。" + "｜".join(results)}
+    if "濃縮成摘要" in system:
+        return {"text": "（測試摘要）使用者傳過很長的訊息。"}
     if "背景替使用者完成" in system:
+        w = text.split()
+        if text.startswith("工具搜尋"):  # 工具搜尋 <資料夾> <關鍵字>
+            return {"calls": [tool_call("search_text", {"path": w[1], "query": w[2]})]}
+        if text.startswith("工具存檔"):
+            return {"calls": [tool_call("save_note", {"title": "任務筆記", "content": "任務寫的"})]}
+        if text.startswith("工具亂叫"):  # 任務沒有這個工具，不該被執行
+            return {"calls": [tool_call("add_reminder", {"text": "不該出現", "due_at": "2099-01-01 09:00"})]}
         time.sleep(1.5)
         return {"text": "# 成果\n\n這是**背景任務**的結果。\n\n- 第一點\n- 第二點\n\n```\ncode block\n```\n"}
+    if "寫今天的摘要" in full and "[上一份摘要" in full:
+        return {"text": "跟上次一樣，沒有新的事"}
     if "寫今天的摘要" in full:
         return {"text": "今天有一件事要注意。\n\n- 目標「測試目標」還沒有提醒\n\n建議先設一個提醒。"}
     if "最多 2 個" in full:
@@ -38,6 +49,26 @@ def decide(body):
             due = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d 09:00")
             return {"calls": [tool_call("add_reminder", {"text": "檢查測試目標進度", "due_at": due})]}
         return {"text": "無"}
+    if len(text) > 2000:
+        return {"text": "收到長訊息"}
+    if "看得到摘要嗎" in text:  # 回報系統提示裡有沒有摘要、這次送來幾則訊息
+        return {"text": f"摘要={'有' if '（測試摘要）' in system else '無'}，訊息數={len(msgs)}"}
+    if "記得什麼" in text:
+        return {"text": f"記憶={'有' if '早上七點運動' in system else '無'}"}
+    if "記住" in text:
+        return {"calls": [tool_call("remember", {"text": "使用者早上七點運動"})]}
+    if "每天提醒" in text:
+        return {"calls": [tool_call("add_reminder", {"text": "每日喝水", "due_at": now.strftime("%Y-%m-%d %H:%M"), "repeat": "daily"})]}
+    if "排程任務" in text:
+        at = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d 09:00")
+        return {"calls": [tool_call("start_task", {"title": "每週整理", "instructions": "整理這週的筆記", "run_at": at, "repeat": "weekly"})]}
+    if "抓網頁" in text:
+        return {"calls": [tool_call("web_fetch", {"url": text.split()[-1]})]}
+    if "全文搜尋" in text:  # 全文搜尋 <資料夾> <關鍵字>
+        w = text.split()
+        return {"calls": [tool_call("search_text", {"path": w[1], "query": w[2]})]}
+    if "讀PDF" in text:
+        return {"calls": [tool_call("read_pdf", {"path": text.split()[-1]})]}
     if "讀檔" in text:  # 路徑寫在訊息裡，用空白隔開
         if "mcp__filesystem__read_multiple_files" not in tools:
             return {"text": "沒有檔案工具"}
@@ -89,6 +120,18 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health/liveliness":
             return self._json(200, "I'm alive!")
+        if self.path == "/page":  # 給 web_fetch 抓的測試網頁
+            data = '<html><head><title>測試頁</title><script>var x="腳本內容";</script></head><body><h1>網頁測試內容</h1><p>第二段 &amp; 符號</p></body></html>'.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
+        if self.path == "/redir-out":  # 轉到別的網站
+            self.send_response(302)
+            self.send_header("Location", "http://example.org/elsewhere")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if not self._auth(): return
         if self.path == "/v1/models":
             return self._json(200, {"object": "list", "data": [

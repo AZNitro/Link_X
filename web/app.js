@@ -7,7 +7,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('lx.' + k, v); } catch { /* 無痕模式 */ } },
 };
 const root = document.documentElement;
-root.dataset.theme = store.get('theme', 'auto');
+root.dataset.theme = store.get('theme', 'dark');
 root.dataset.size = store.get('size', /OculusBrowser|Quest/i.test(navigator.userAgent) ? '1.3' : '1');
 
 const $ = (id) => document.getElementById(id);
@@ -134,7 +134,7 @@ function md(src) {
 // ── 狀態 ──
 const S = {
   info: null, items: [], more: false,
-  approvals: [], fsApprovals: [], tasks: [], reminders: [], goals: [], feed: [],
+  approvals: [], permissions: [], tasks: [], reminders: [], goals: [], feed: [], memories: [], mcp: { items: [], editable: false },
   conversations: [], convId: Number(store.get('conv', '1')) || 1,
   streaming: false, pendingUser: null, liveText: '', thinking: false, error: null,
   openTasks: new Set(),
@@ -164,18 +164,53 @@ function smallBtn(label, onclick, kind) {
   const extra = kind === true ? ' btn-primary' : kind === 'quiet' ? ' btn-quiet' : '';
   return el('button', { class: `btn btn-small${extra}`, type: 'button', text: label, onclick });
 }
-const FS_READ_TOOLS = new Set(['read_file', 'read_text_file', 'read_media_file', 'read_multiple_files', 'list_directory', 'list_directory_with_sizes', 'directory_tree', 'search_files', 'get_file_info']);
-const isFsReadApproval = (a) => {
-  if (!a || !a.tool || !a.tool.startsWith('mcp__filesystem__')) return false;
-  if (!FS_READ_TOOLS.has(a.tool.slice('mcp__filesystem__'.length))) return false;
-  try { return Object.keys(JSON.parse(typeof a.args === 'string' ? a.args : '{}')).some((k) => k === 'path' || k === 'paths'); }
-  catch { return false; }
+// ── 批准視窗：所有要你同意的動作都在這一個地方決定 ──
+const laterIds = new Set(); // 按了「稍後再說」的不再自己跳出來，要從清單點「查看」
+let shownApproval = 0;
+const ORIGIN_TEXT = {
+  chat: () => '你在對話裡要求的，執行前先確認。',
+  brief: () => '助理主動提出的建議。',
+  task: (a) => `背景任務「${a.task_title || ''}」做到一半需要你同意，它正在等。`,
 };
+/** 顯示指定的請求；沒指定就顯示下一個還沒看過的。沒有東西要決定就關掉視窗。 */
+function showApproval(id) {
+  const pending = S.approvals.filter((a) => a.status === 'pending');
+  const a = id ? pending.find((x) => x.id === id) : pending.find((x) => !laterIds.has(x.id));
+  const dlg = $('approval');
+  if (!a) { shownApproval = 0; if (dlg.open) dlg.close(); return; }
+  shownApproval = a.id; laterIds.delete(a.id);
+  const info = a.info || {};
+  let args = {};
+  try { args = JSON.parse(a.args) || {}; } catch { /* 顯示不了參數，至少還有摘要 */ }
+  $('approval-more').hidden = pending.length < 2;
+  $('approval-more').textContent = pending.length;
+  $('approval-origin').textContent = (ORIGIN_TEXT[a.origin] || ORIGIN_TEXT.chat)(a);
+  $('approval-summary').textContent = a.summary;
+  $('approval-warning').textContent = info.warning || '';
+  // 完整的參數：要寫進檔案的內容、要連的網址，都看得到才按得下去
+  $('approval-detail').replaceChildren(
+    el('div', { class: 'arg-k', text: '工具' }), el('pre', { class: 'arg-v', text: a.tool }),
+    ...Object.entries(args).flatMap(([k, v]) => [
+      el('div', { class: 'arg-k', text: k }),
+      el('pre', { class: 'arg-v', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }),
+    ]));
+  $('approval-remember').textContent = info.remember_label ? `「${info.remember_label}」會記下：${info.remember_scopes.map((scope) => permScope({ kind: info.remember_kind, scope })).join('、')}。之後可以在「權限」撤銷。` : '';
+  $('approval-acts').replaceChildren(
+    smallBtn('批准一次', () => decide(a.id, 'approve'), true),
+    info.remember_label ? smallBtn(info.remember_label, () => decide(a.id, 'approve_always')) : null,
+    smallBtn('拒絕', () => decide(a.id, 'reject')));
+  if (!dlg.open) dlg.showModal();
+}
 const decide = (id, decision) => act(async () => {
-  const r = await api('POST', `/api/approvals/${id}/${decision}`);
-  if (r.status === 'failed') toast(`批准了，但沒做成：${r.result}`);
-  await Promise.all([loadApprovals(), loadFsApprovals(), loadThread()]);
+  for (const b of $('approval-acts').querySelectorAll('button')) b.disabled = true;
+  try {
+    const r = await api('POST', `/api/approvals/${id}/${decision}`);
+    if (r.status === 'failed') toast(`批准了，但沒做成：${r.result}`);
+  } finally {
+    await Promise.all([loadApprovals(), loadPermissions(), loadThread()]);
+  }
 });
+const REPEAT = { daily: '每天', weekdays: '週一到週五', weekly: '每週', monthly: '每月' };
 const doneReminder = (id) => act(async () => { await api('POST', `/api/reminders/${id}/done`); await loadReminders(); renderThread(); });
 
 function renderEvent(ev) {
@@ -185,12 +220,9 @@ function renderEvent(ev) {
     case 'approval': {
       const a = S.approvals.find((x) => x.id === ev.approval_id);
       if (a && a.status === 'pending') {
-        const acts = [smallBtn('批准', () => decide(a.id, 'approve'), true)];
-        if (isFsReadApproval(a)) acts.push(smallBtn('以後都允許這個資料夾', () => decide(a.id, 'approve_always')));
-        acts.push(smallBtn('拒絕', () => decide(a.id, 'reject')));
         return el('div', { class: 'note waiting' },
           el('span', {}, el('mark', { text: '等你決定' }), ` ${ev.summary}`),
-          el('span', { class: 'acts' }, ...acts));
+          el('span', { class: 'acts' }, smallBtn('查看', () => showApproval(a.id), true)));
       }
       return note('', '·', `請你決定：${ev.summary}`);
     }
@@ -284,6 +316,17 @@ async function loadConversations() {
   sel.replaceChildren(...S.conversations.map((c) => el('option', {
     value: String(c.id), text: c.count ? `${c.title}（${c.count}）` : c.title, selected: c.id === S.convId,
   })));
+  // 寬螢幕的左欄清單，以及對話上方的標題
+  const initial = (title) => [...title.trim()][0] || '·';
+  $('conv-list').replaceChildren(el('h2', { text: '對話' }), ...S.conversations.map((c) => el('button', {
+    class: 'conv-item', type: 'button', 'aria-current': String(c.id === S.convId),
+    onclick: () => act(() => switchConversation(c.id)),
+  },
+    el('span', { class: 'avatar', text: initial(c.title), 'aria-hidden': 'true' }),
+    el('span', {}, el('span', { class: 't', text: c.title }), el('span', { class: 's', text: `${c.count ? `${c.count} 則 · ` : ''}${when(c.updated_at)}` })))));
+  const cur = S.conversations.find((c) => c.id === S.convId);
+  $('conv-title').textContent = cur?.title || '';
+  $('conv-avatar').textContent = initial(cur?.title || '');
 }
 async function switchConversation(id) {
   if (S.streaming || id === S.convId) return;
@@ -381,7 +424,7 @@ function renderFeed() {
   const box = $('feed-list');
   box.replaceChildren();
   if (!S.feed.length) {
-    box.append(empty(`還沒有動態。每天 ${S.info?.brief_time || '08:00'} 會有一份摘要，提醒到期和任務完成也會記在這裡。`));
+    box.append(empty(`還沒有動態。每天 ${S.info?.brief_time || '08:00'} 有新的事就會寫一份摘要，提醒到期和任務完成也會記在這裡。`));
     return;
   }
   let last = null;
@@ -398,16 +441,13 @@ function renderFeed() {
 function renderApprovals() {
   const pending = S.approvals.filter((a) => a.status === 'pending');
   $('approvals-block').hidden = !pending.length;
-  $('approvals-list').replaceChildren(...pending.map((a) => {
-    const acts = [smallBtn('批准', () => decide(a.id, 'approve'), true)];
-    if (isFsReadApproval(a)) acts.push(smallBtn('以後都允許這個資料夾', () => decide(a.id, 'approve_always')));
-    acts.push(smallBtn('拒絕', () => decide(a.id, 'reject')));
-    return el('div', { class: 'row waiting' },
-      el('div', { class: 'row-title', text: a.summary }),
-      el('div', { class: 'row-body', text: a.origin === 'brief' ? '助理主動提出的建議' : '你在對話裡要求的，執行前先確認' }),
-      el('div', { class: 'row-acts' }, ...acts));
-  }));
+  $('approvals-list').replaceChildren(...pending.map((a) => el('div', { class: 'row waiting' },
+    el('div', { class: 'row-title', text: a.summary }),
+    el('div', { class: 'row-body', text: (ORIGIN_TEXT[a.origin] || ORIGIN_TEXT.chat)(a) }),
+    el('div', { class: 'row-acts' }, smallBtn('查看', () => showApproval(a.id), true)))));
   setCount('tasks', pending.length);
+  // 正在看的那一筆還沒決定就留著；決定了（或別的分頁決定了）就換下一筆
+  showApproval(pending.some((a) => a.id === shownApproval) ? shownApproval : 0);
 }
 
 const TASK_STATUS = { queued: '排隊中', running: '執行中', done: '完成', failed: '失敗', cancelled: '已取消' };
@@ -418,14 +458,17 @@ function renderTasks() {
   for (const t of S.tasks) {
     const open = S.openTasks.has(t.id);
     const active = t.status === 'queued' || t.status === 'running';
+    // 排在之後才跑的任務：顯示排定的時間；會重複的標出週期
+    const later = t.status === 'queued' && t.run_at && t.run_at * 1000 > Date.now();
+    const rep = REPEAT[t.repeat] ? `${REPEAT[t.repeat]}重複` : '';
     const row = el('div', { class: 'row' },
       el('div', { class: 'row-top' },
         el('button', {
           class: 'row-title', type: 'button', text: t.title, 'aria-expanded': String(open),
           onclick: () => { open ? S.openTasks.delete(t.id) : S.openTasks.add(t.id); renderTasks(); },
         }),
-        el('span', { class: `status ${t.status}`, text: TASK_STATUS[t.status] || t.status })),
-      el('div', { class: 'row-meta', text: when(t.updated_at) }));
+        el('span', { class: `status ${t.status}`, text: later ? '排定' : TASK_STATUS[t.status] || t.status })),
+      el('div', { class: 'row-meta', text: [when(later ? t.run_at : t.updated_at), active ? rep : ''].filter(Boolean).join(' · ') }));
     if (open) {
       row.append(el('div', { class: 'row-body', text: t.instructions }));
       if (t.status === 'done') row.append(el('div', { class: 'result md', html: md(t.result) }));
@@ -448,7 +491,7 @@ function renderReminders() {
     box.append(el('div', { class: `row${fired ? ' waiting' : ''}` },
       el('div', { class: 'row-top' },
         el('span', { class: 'row-title', text: r.text }),
-        el('span', { class: 'row-meta', text: fired ? `時間到了，${when(r.due_at)}` : when(r.due_at) }),
+        el('span', { class: 'row-meta', text: fired ? `時間到了，${when(r.due_at)}` : [when(r.due_at), REPEAT[r.repeat]].filter(Boolean).join(' · ') }),
         fired
           ? smallBtn('完成', () => doneReminder(r.id), true)
           : smallBtn('刪除', () => act(async () => { await api('DELETE', `/api/reminders/${r.id}`); await loadReminders(); }), 'quiet'))));
@@ -482,7 +525,7 @@ function renderGoals() {
 }
 
 function setCount(which, n) {
-  for (const id of [`count-${which}`, `count-${which}-side`]) {
+  for (const id of [`count-${which}`, `count-${which}-side`, `count-${which}-strip`]) {
     $(id).hidden = !n;
     $(id).textContent = n;
   }
@@ -492,20 +535,57 @@ function setCount(which, n) {
 
 const loadFeed = async () => { S.feed = (await api('GET', '/api/feed')).items; renderFeed(); };
 const loadApprovals = async () => { S.approvals = (await api('GET', '/api/approvals')).items; renderApprovals(); };
-const loadFsApprovals = async () => { S.fsApprovals = (await api('GET', '/api/fs-approvals')).items; renderFsApprovals(); };
-function renderFsApprovals() {
-  const box = $('fs-approvals-list');
-  if (!box) return;
-  if (!S.fsApprovals || !S.fsApprovals.length) {
-    box.replaceChildren(el('p', { class: 'hint', text: '還沒有。看資料夾時選「以後都允許這個資料夾」就會出現在這裡。' }));
-    return;
-  }
-  box.replaceChildren(...S.fsApprovals.map((a) => el('div', { class: 'row' },
-    el('div', { class: 'row-title', text: a.root }),
-    el('div', { class: 'row-acts' }, smallBtn('撤銷', () => act(async () => {
-      await api('DELETE', '/api/fs-approvals', { root: a.root });
-      await loadFsApprovals();
-    }), 'quiet')))));
+const loadPermissions = async () => { S.permissions = (await api('GET', '/api/permissions')).items; renderPermissions(); };
+const PERM_KINDS = { fs_read: '可以讀取的資料夾', fs_write: '可以寫入的資料夾（也可以讀）', web: '可以連的網站', tool: '不用問就能做的動作' };
+function permScope(p) {
+  if (p.kind === 'web') return p.scope === '*' ? '所有網站' : p.scope;
+  if (p.kind !== 'tool') return p.scope;
+  if (p.scope === 'save_note') return '存筆記檔';
+  const m = /^mcp__(.+?)__(.+)$/.exec(p.scope);
+  return m ? `MCP ${m[1]}::${m[2]}` : p.scope;
+}
+function renderPermissions() {
+  const box = $('perms-list');
+  if (!S.permissions.length) { box.replaceChildren(el('p', { class: 'hint', text: '還沒有允許過任何事，現在每個動作都會先問你。' })); return; }
+  box.replaceChildren(...Object.entries(PERM_KINDS).flatMap(([kind, title]) => {
+    const list = S.permissions.filter((p) => p.kind === kind);
+    return !list.length ? [] : [el('h3', { text: title }), ...list.map((p) => el('div', { class: 'row' }, el('div', { class: 'row-top' },
+      el('span', { class: 'row-title', text: permScope(p) }),
+      smallBtn('撤銷', () => act(async () => { await api('DELETE', `/api/permissions/${p.id}`); await loadPermissions(); }), 'quiet'))))];
+  }));
+}
+const loadMemories = async () => { S.memories = (await api('GET', '/api/memories')).items; renderMemories(); };
+function renderMemories() {
+  const box = $('memories-list');
+  if (!S.memories.length) { box.replaceChildren(el('p', { class: 'hint', text: '還沒有。' })); return; }
+  box.replaceChildren(...S.memories.map((m) => el('div', { class: 'row' }, el('div', { class: 'row-top' },
+    el('span', { class: 'row-body', style: 'flex:1;margin:0', text: m.text }),
+    smallBtn('刪除', () => act(async () => { await api('DELETE', `/api/memories/${m.id}`); await loadMemories(); }), 'quiet')))));
+}
+const loadMcp = async () => { S.mcp = await api('GET', '/api/mcp'); renderMcp(); };
+function renderMcp() {
+  const box = $('mcp-list');
+  const { items, editable } = S.mcp;
+  $('mcp-form').hidden = !editable;
+  $('mcp-remote-hint').hidden = editable;
+  if (!items.length) { box.replaceChildren(el('p', { class: 'hint', text: '還沒有設定任何 MCP server。' })); return; }
+  box.replaceChildren(...items.map((s) => {
+    const state = el('span', { class: `status ${s.ok ? 'done' : 'failed'}`, text: s.ok ? `${s.tools} 個工具` : '連不上' });
+    const acts = [smallBtn('測試', (e) => act(async () => {
+      const b = e.currentTarget;
+      b.disabled = true; b.textContent = '測試中';
+      try { const r = await api('POST', `/api/mcp/${encodeURIComponent(s.name)}/test`); toast(`${s.name} 連得上，${r.tools} 個工具`); }
+      finally { await loadMcp(); }
+    }))];
+    if (editable) acts.push(smallBtn('移除', () => {
+      if (confirm(`移除 MCP server「${s.name}」？它的工具會從助理那裡消失。`)) act(async () => { await api('DELETE', `/api/mcp/${encodeURIComponent(s.name)}`); await loadMcp(); });
+    }, 'quiet'));
+    return el('div', { class: 'row' },
+      el('div', { class: 'row-top' }, el('span', { class: 'row-title', text: s.name }), state),
+      el('code', { text: [s.command, ...s.args].join(' ') }),
+      s.ok ? null : el('div', { class: 'form-error', text: s.error }),
+      el('div', { class: 'row-acts' }, ...acts));
+  }));
 }
 const loadTasks = async () => { S.tasks = (await api('GET', '/api/tasks')).items; renderTasks(); };
 const loadReminders = async () => { S.reminders = (await api('GET', '/api/reminders')).items; renderReminders(); };
@@ -517,7 +597,7 @@ async function loadInfo() {
 }
 async function loadAll() {
   await loadInfo();
-  await Promise.all([loadApprovals(), loadFsApprovals(), loadReminders(), loadTasks(), loadGoals(), loadFeed(), loadConversations()]);
+  await Promise.all([loadApprovals(), loadPermissions(), loadReminders(), loadTasks(), loadGoals(), loadFeed(), loadConversations(), loadMemories(), loadMcp()]);
   await loadThread(); // 對話串要用到批准和提醒的狀態，所以放最後
 }
 
@@ -539,7 +619,9 @@ function connectEvents() {
       case 'goals': await loadGoals(); break;
       case 'tasks': await loadTasks(); break;
       case 'approvals': await loadApprovals(); renderThread(); break;
-      case 'fs-approvals': await loadFsApprovals(); break;
+      case 'permissions': await loadPermissions(); break;
+      case 'memories': await loadMemories(); break;
+      case 'mcp': await loadMcp(); break;
       case 'conversations': await loadConversations(); break;
       case 'reminder_fired':
         await loadReminders(); renderThread();
@@ -682,7 +764,15 @@ async function init() {
   });
   $('load-older').addEventListener('click', () => act(loadOlder));
   $('conv-select').addEventListener('change', (e) => act(() => switchConversation(Number(e.target.value))));
-  $('conv-new').addEventListener('click', () => act(newConversation));
+  for (const b of document.querySelectorAll('[data-conv-new]')) b.addEventListener('click', () => act(newConversation));
+
+  // 狀態列：時鐘、深淺色開關
+  const tick = () => { const d = new Date(); $('strip-clock').textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+  tick(); setInterval(tick, 20000);
+  $('theme-switch').addEventListener('click', () => {
+    const next = root.dataset.theme === 'light' ? 'dark' : 'light';
+    root.dataset.theme = next; store.set('theme', next);
+  });
   $('conv-clear').addEventListener('click', () => act(clearConversation));
   $('conv-delete').addEventListener('click', () => act(deleteConversation));
   $('conv-rename').addEventListener('click', () => act(renameConversation));
@@ -711,7 +801,7 @@ async function init() {
     e.preventDefault();
     const f = e.currentTarget;
     try {
-      await api('POST', '/api/tasks', { title: $('task-title').value, instructions: $('task-instructions').value });
+      await api('POST', '/api/tasks', { title: $('task-title').value, instructions: $('task-instructions').value, run_at: $('task-when').value, repeat: $('task-repeat').value });
       f.reset(); formError(f, '');
       $('task-new-toggle').click();
       await loadTasks();
@@ -726,7 +816,7 @@ async function init() {
     const due = Math.floor(new Date($('reminder-when').value).getTime() / 1000);
     try {
       if (!Number.isFinite(due)) throw new Error('請選提醒時間');
-      await api('POST', '/api/reminders', { text: $('reminder-text').value, due_at: due });
+      await api('POST', '/api/reminders', { text: $('reminder-text').value, due_at: due, repeat: $('reminder-repeat').value });
       $('reminder-text').value = ''; formError(f, '');
       await loadReminders();
     } catch (err) { formError(f, err.message); }
@@ -753,6 +843,49 @@ async function init() {
     const p = await Notification.requestPermission();
     if (p === 'granted') e.currentTarget.hidden = true;
     else $('settings-error').textContent = '瀏覽器沒有允許通知。可以到瀏覽器的網站設定裡開啟。';
+  });
+  // 批准視窗：按「稍後再說」或 Esc 關掉的，之後不再自己跳出來
+  $('approval-later').addEventListener('click', () => $('approval').close());
+  $('approval').addEventListener('close', () => { if (shownApproval) laterIds.add(shownApproval); shownApproval = 0; });
+  // 權限頁
+  $('open-perms').addEventListener('click', () => { $('perm-error').textContent = ''; $('perms').showModal(); });
+  const permHint = () => {
+    const kind = $('perm-kind').value;
+    $('perm-scope').hidden = kind === 'tool';
+    $('perm-scope').placeholder = kind === 'web' ? 'example.com（填 * 是所有網站）' : '/home/我/文件';
+  };
+  $('perm-kind').addEventListener('change', permHint);
+  permHint();
+  $('perm-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kind = $('perm-kind').value;
+    try {
+      await api('POST', '/api/permissions', { kind, scope: kind === 'tool' ? 'save_note' : $('perm-scope').value });
+      $('perm-scope').value = ''; $('perm-error').textContent = '';
+      await loadPermissions();
+    } catch (err) { $('perm-error').textContent = err.message; }
+  });
+  $('memory-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('POST', '/api/memories', { text: $('memory-text').value });
+      $('memory-text').value = ''; $('memory-error').textContent = '';
+      await loadMemories();
+    } catch (err) { $('memory-error').textContent = err.message; }
+  });
+  $('mcp-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    const btn = f.querySelector('button');
+    btn.disabled = true; btn.textContent = '啟動測試中';
+    try {
+      const args = $('mcp-args').value.split('\n').map((s) => s.trim()).filter(Boolean);
+      const r = await api('POST', '/api/mcp', { name: $('mcp-name').value, command: $('mcp-command').value, args });
+      f.reset(); formError(f, '');
+      toast(`已新增，${r.tools} 個工具`);
+      await loadMcp();
+    } catch (err) { formError(f, err.message); }
+    btn.disabled = false; btn.textContent = '測試並新增';
   });
   $('logout').addEventListener('click', () => act(async () => { await api('POST', '/api/logout'); location.reload(); }));
 

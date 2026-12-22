@@ -3,6 +3,7 @@
 
 mod agent;
 mod api;
+mod builtin;
 mod db;
 mod llm;
 mod mcp;
@@ -25,6 +26,8 @@ pub struct Config {
     /// 設了才需要登入。綁在非本機位址時一定要設。
     pub token: Option<String>,
     pub data_dir: PathBuf,
+    /// 讓 web_fetch 也能抓本機和區網的位址。預設不行。
+    pub fetch_private: bool,
 }
 
 pub struct AppState {
@@ -39,6 +42,8 @@ pub struct AppState {
     pub chat_lock: tokio::sync::Mutex<()>,
     /// 正在跑的背景任務（編號和中止把手），取消時用來真的停下它。
     pub running_task: std::sync::Mutex<Option<(i64, tokio::task::AbortHandle)>>,
+    /// 正在產生摘要的對話，避免同一個對話同時摘要兩次。
+    pub summarizing: std::sync::Mutex<std::collections::HashSet<i64>>,
 }
 
 impl AppState {
@@ -122,10 +127,26 @@ async fn main() {
         eprintln!("開啟資料庫失敗：{e}");
         std::process::exit(2);
     });
+    // 密語換了（或拿掉了），之前登入的裝置全部要重新登入。資料庫裡只留密語的指紋，不留密語本身。
+    // 超過 30 天的登入也順手清掉。
+    let token_tag = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        token.hash(&mut h);
+        format!("{:016x}", h.finish())
+    };
+    let changed = db.kv_get("token_tag").as_deref() != Some(token_tag.as_str());
+    let cleared = db
+        .exec("DELETE FROM sessions WHERE ?1 OR created_at<?2", rusqlite::params![changed, db::now() - api::SESSION_SECS])
+        .and_then(|_| db.kv_set("token_tag", &token_tag));
+    if let Err(e) = cleared {
+        eprintln!("整理登入紀錄失敗：{e}");
+        std::process::exit(2);
+    }
 
     let mcp_config = PathBuf::from(env("LINK_X_MCP_CONFIG").unwrap_or_else(|| data_dir.join("mcp.json").to_string_lossy().into_owned()));
     let mcp_idle_secs = env("LINK_X_MCP_IDLE_SECS").and_then(|v| v.parse().ok()).unwrap_or(60);
-    let mcp = mcp::McpManager::init(mcp::load_config(&mcp_config), mcp_idle_secs).await;
+    let mcp = mcp::McpManager::init(mcp_config, mcp_idle_secs).await;
 
     let stream = env("LLM_STREAM").map(|v| v != "0").unwrap_or(true);
     let concurrency = env("LLM_CONCURRENCY").and_then(|v| v.parse().ok()).unwrap_or(2);
@@ -138,6 +159,7 @@ async fn main() {
             asr_model: env("ASR_MODEL").unwrap_or_else(|| "breeze-asr-25".into()),
             token,
             data_dir,
+            fetch_private: env("LINK_X_FETCH_PRIVATE").is_some_and(|v| v == "1"),
         },
         db,
         llm: llm::Llm::new(base.clone(), key, stream, concurrency),
@@ -145,6 +167,7 @@ async fn main() {
         events,
         chat_lock: tokio::sync::Mutex::new(()),
         running_task: std::sync::Mutex::new(None),
+        summarizing: Default::default(),
     });
 
     tokio::spawn(sched::run(state.clone()));
@@ -162,7 +185,7 @@ async fn main() {
 
     // 即時事件的連線會一直開著，所以 Ctrl-C 時直接結束，不等它們關閉。資料在 SQLite（WAL），不會遺失。
     tokio::select! {
-        r = axum::serve(listener, app) => {
+        r = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => {
             if let Err(e) = r {
                 eprintln!("伺服器錯誤：{e}");
             }

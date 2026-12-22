@@ -15,6 +15,8 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS conversations(
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   title      TEXT NOT NULL DEFAULT '新對話',
+  summary      TEXT NOT NULL DEFAULT '',     -- 較早內容的摘要（對話太長時自動產生）
+  summary_upto INTEGER NOT NULL DEFAULT 0,   -- 摘要涵蓋到哪一則訊息（含），之後的才原文送給模型
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS reminders(
   text       TEXT NOT NULL,
   due_at     INTEGER NOT NULL,
   status     TEXT NOT NULL DEFAULT 'pending',  -- pending | fired | done
+  repeat     TEXT NOT NULL DEFAULT '',         -- '' | daily | weekdays | weekly | monthly
   created_at INTEGER NOT NULL,
   fired_at   INTEGER
 );
@@ -52,6 +55,8 @@ CREATE TABLE IF NOT EXISTS tasks(
   status       TEXT NOT NULL DEFAULT 'queued', -- queued | running | done | failed | cancelled
   result       TEXT NOT NULL DEFAULT '',
   error        TEXT NOT NULL DEFAULT '',
+  run_at       INTEGER,                        -- 排定的開始時間；NULL 代表馬上
+  repeat       TEXT NOT NULL DEFAULT '',       -- 同 reminders.repeat
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
@@ -60,12 +65,13 @@ CREATE TABLE IF NOT EXISTS approvals(
   tool           TEXT NOT NULL,
   summary        TEXT NOT NULL,
   args           TEXT NOT NULL,                -- JSON
-  origin         TEXT NOT NULL,                -- chat | brief
+  origin         TEXT NOT NULL,                -- chat | brief | task
   status         TEXT NOT NULL DEFAULT 'pending', -- pending | running | approved | rejected | failed
   result         TEXT NOT NULL DEFAULT '',
   conversation_id INTEGER,                     -- chat 來源才有，決定後用來接續對話
   message_id     INTEGER,                      -- chat 來源才有，提出這個呼叫的 assistant 訊息
   tool_call_id   TEXT,                         -- chat 來源才有，對應 assistant 的 tool_calls
+  task_id        INTEGER,                      -- task 來源才有，哪個背景任務在等這個決定
   created_at     INTEGER NOT NULL,
   decided_at     INTEGER
 );
@@ -75,6 +81,22 @@ CREATE TABLE IF NOT EXISTS feed(
   title      TEXT NOT NULL,
   body       TEXT NOT NULL DEFAULT '',
   ref_id     INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS permissions(
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind       TEXT NOT NULL,                    -- fs_read | fs_write | web | tool
+  scope      TEXT NOT NULL,                    -- 資料夾、主機名稱或工具名稱
+  created_at INTEGER NOT NULL,
+  UNIQUE(kind, scope)
+);
+CREATE TABLE IF NOT EXISTS memories(
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  text       TEXT NOT NULL,                    -- 每個對話都會讓模型看到
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+  id         TEXT PRIMARY KEY,                 -- 登入後發的隨機編號，cookie 裡放的是它，不是密語
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv(
@@ -103,13 +125,28 @@ impl Db {
         add_column(&conn, "approvals", "conversation_id", "INTEGER")?;
         add_column(&conn, "approvals", "message_id", "INTEGER")?;
         add_column(&conn, "approvals", "tool_call_id", "TEXT")?;
+        add_column(&conn, "approvals", "task_id", "INTEGER")?;
+        add_column(&conn, "conversations", "summary", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&conn, "conversations", "summary_upto", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&conn, "reminders", "repeat", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&conn, "tasks", "run_at", "INTEGER")?;
+        add_column(&conn, "tasks", "repeat", "TEXT NOT NULL DEFAULT ''")?;
         // 上次關機時執行到一半的批准：不確定做完沒有，不能自動重做（可能是寫入）。
         conn.execute(
             "UPDATE approvals SET status='failed', result='程式在執行途中被關閉，不確定有沒有完成', decided_at=strftime('%s','now') WHERE status='running'",
             [],
         )?;
-        // 上次關機時還在跑的任務，重新排隊。
+        // 上次關機時還在跑的任務，重新排隊（從頭做）；它當時在等的批准請求已經沒有人等了，一起清掉。
         conn.execute("UPDATE tasks SET status='queued' WHERE status='running'", [])?;
+        conn.execute("DELETE FROM approvals WHERE task_id IS NOT NULL AND status='pending'", [])?;
+        // 舊版把「永久允許讀取的資料夾」存成 kv 裡的一個 JSON 陣列，搬進權限表。
+        let old: Option<String> = conn.query_row("SELECT value FROM kv WHERE key='fs_approvals'", [], |r| r.get(0)).ok();
+        if let Some(old) = old {
+            for root in serde_json::from_str::<Vec<String>>(&old).unwrap_or_default() {
+                conn.execute("INSERT OR IGNORE INTO permissions(kind,scope,created_at) VALUES('fs_read',?1,strftime('%s','now'))", [root])?;
+            }
+            conn.execute("DELETE FROM kv WHERE key='fs_approvals'", [])?;
+        }
         Ok(Db(Arc::new(Mutex::new(conn))))
     }
 

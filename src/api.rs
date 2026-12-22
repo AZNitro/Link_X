@@ -1,11 +1,12 @@
 //! HTTP 端點：REST + 兩條 SSE（對話串流、即時事件），以及登入與來源檢查。
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -18,6 +19,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::agent;
 use crate::db;
+use crate::mcp;
 use crate::tools;
 use crate::web;
 use crate::AppState;
@@ -69,7 +71,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tasks/{id}", axum::routing::delete(task_delete))
         .route("/approvals", get(approvals))
         .route("/approvals/{id}/{decision}", post(approval_decide))
-        .route("/fs-approvals", get(fs_approvals).delete(fs_approval_delete))
+        .route("/permissions", get(permissions).post(permission_add))
+        .route("/permissions/{id}", axum::routing::delete(permission_delete))
+        .route("/memories", get(memories).post(memory_add))
+        .route("/memories/{id}", axum::routing::delete(memory_delete))
+        .route("/mcp", get(mcp_list).post(mcp_add))
+        .route("/mcp/{name}", axum::routing::delete(mcp_remove))
+        .route("/mcp/{name}/test", post(mcp_test))
         .route("/models", get(models))
         .route("/settings", axum::routing::put(settings_put))
         .route("/transcribe", post(transcribe).layer(DefaultBodyLimit::max(25 * 1024 * 1024)));
@@ -93,11 +101,17 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// 登入多久後要重新登入（30 天）。
+pub const SESSION_SECS: i64 = 30 * 86_400;
+
+/// cookie 裡放的是登入時發的隨機編號，不是密語本身：密語只在登入那一次經過網路，
+/// 登出或換密語後舊的 cookie 就沒用了。
 fn authed(state: &AppState, headers: &HeaderMap) -> bool {
-    match &state.cfg.token {
-        None => true,
-        Some(t) => cookie_token(headers).is_some_and(|c| same(&c, t)),
+    if state.cfg.token.is_none() {
+        return true;
     }
+    let Some(id) = cookie_token(headers) else { return false };
+    state.db.count("SELECT COUNT(*) FROM sessions WHERE id=?1 AND created_at>?2", params![id, db::now() - SESSION_SECS]).unwrap_or(0) > 0
 }
 
 fn host_only(hostport: &str) -> &str {
@@ -149,11 +163,24 @@ async fn login(State(state): St, Json(body): Json<Value>) -> Response {
         tokio::time::sleep(Duration::from_millis(800)).await; // 拖慢亂猜
         return ApiError(StatusCode::UNAUTHORIZED, "密語不對。".into()).into_response();
     }
-    let cookie = format!("link_x={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000");
+    let mut raw = [0u8; 32];
+    if getrandom::fill(&mut raw).is_err() {
+        return ApiError(StatusCode::INTERNAL_SERVER_ERROR, "系統給不出亂數，沒辦法登入。".into()).into_response();
+    }
+    let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    if let Err(e) = state.db.exec("INSERT INTO sessions(id,created_at) VALUES(?1,?2)", params![id, db::now()]) {
+        return ApiError::from(e).into_response();
+    }
+    let cookie = format!("link_x={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECS}");
     ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
 }
 
-async fn logout() -> Response {
+async fn logout(State(state): St, headers: HeaderMap) -> Response {
+    if let Some(id) = cookie_token(&headers)
+        && let Err(e) = state.db.exec("DELETE FROM sessions WHERE id=?1", [id])
+    {
+        return ApiError::from(e).into_response();
+    }
     ([(header::SET_COOKIE, "link_x=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")], Json(json!({"ok": true}))).into_response()
 }
 
@@ -248,7 +275,12 @@ async fn conversation_clear(State(state): St, Path(id): Path<i64>) -> ApiResult 
     if !conv_exists(&state, id) {
         return Err(ApiError(StatusCode::NOT_FOUND, "找不到這個對話".into()));
     }
-    state.db.exec("DELETE FROM messages WHERE conversation_id=?1 AND role IN ('user','assistant','tool')", [id])?;
+    state.db.with(|c| {
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM messages WHERE conversation_id=?1 AND role IN ('user','assistant','tool')", [id])?;
+        tx.execute("UPDATE conversations SET summary='', summary_upto=0 WHERE id=?1", [id])?;
+        tx.commit()
+    })?;
     state.notify(json!({"type": "thread"}));
     Ok(Json(json!({"ok": true})))
 }
@@ -360,7 +392,7 @@ async fn feed(State(state): St) -> ApiResult {
 }
 
 async fn brief_now(State(state): St) -> ApiResult {
-    agent::run_brief(state.clone()).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    agent::run_brief(state.clone(), true).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
     // 今天已經有摘要了，排程就不用再產生一次。
     state.db.kv_set("last_brief_date", &chrono::Local::now().format("%Y-%m-%d").to_string())?;
     Ok(Json(json!({"ok": true})))
@@ -370,7 +402,7 @@ async fn brief_now(State(state): St) -> ApiResult {
 
 async fn reminders(State(state): St) -> ApiResult {
     let rows = state.db.rows(
-        "SELECT id,text,due_at,status,fired_at FROM reminders
+        "SELECT id,text,due_at,status,fired_at,repeat FROM reminders
          WHERE status!='done' OR fired_at > ?1 OR created_at > ?1
          ORDER BY CASE status WHEN 'fired' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, due_at LIMIT 100",
         [db::now() - 86_400],
@@ -379,16 +411,8 @@ async fn reminders(State(state): St) -> ApiResult {
 }
 
 async fn reminder_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
-    let text = body["text"].as_str().unwrap_or("").trim();
     let due = body["due_at"].as_i64().ok_or_else(|| bad("請選提醒時間"))?;
-    if text.is_empty() {
-        return Err(bad("請輸入要提醒的事"));
-    }
-    if due < db::now() - 60 {
-        return Err(bad("這個時間已經過了"));
-    }
-    let id = state.db.insert("INSERT INTO reminders(text,due_at,created_at) VALUES(?1,?2,?3)", params![text, due, db::now()])?;
-    state.notify(json!({"type": "reminders"}));
+    let id = tools::add_reminder(&state, body["text"].as_str().unwrap_or(""), due, body["repeat"].as_str().unwrap_or("")).map_err(|e| bad(&e))?;
     Ok(Json(json!({"id": id})))
 }
 
@@ -439,7 +463,7 @@ async fn goal_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
 
 async fn tasks(State(state): St) -> ApiResult {
     let rows = state.db.rows(
-        "SELECT id,title,instructions,status,result,error,created_at,updated_at FROM tasks ORDER BY id DESC LIMIT 50",
+        "SELECT id,title,instructions,status,result,error,run_at,repeat,created_at,updated_at FROM tasks ORDER BY id DESC LIMIT 50",
         [],
     )?;
     Ok(Json(json!({"items": rows})))
@@ -455,6 +479,12 @@ async fn task_cancel(State(state): St, Path(id): Path<i64>) -> ApiResult {
         "UPDATE tasks SET status='cancelled', updated_at=?2 WHERE id=?1 AND status IN ('queued','running')",
         params![id, db::now()],
     )?;
+    // 它正在等的批准請求也一起收掉，免得使用者批准一個已經沒有人等的動作。
+    state.db.exec(
+        "UPDATE approvals SET status='rejected', result='任務已取消', decided_at=?2 WHERE task_id=?1 AND status='pending'",
+        params![id, db::now()],
+    )?;
+    state.notify(json!({"type": "approvals"}));
     // 正在跑的就真的停下來，把閘道的額度還回去。
     let running = state.running_task.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(running_id, _)| *running_id == id);
     if let Some((_, handle)) = running {
@@ -471,28 +501,94 @@ async fn task_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
 }
 
 async fn approvals(State(state): St) -> ApiResult {
-    let rows = state.db.rows(
-        "SELECT id,tool,summary,args,origin,status,result,created_at,decided_at FROM approvals
-         ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC LIMIT 40",
+    let mut rows = state.db.rows(
+        "SELECT a.id,a.tool,a.summary,a.args,a.origin,a.status,a.result,a.created_at,a.decided_at,t.title AS task_title
+         FROM approvals a LEFT JOIN tasks t ON t.id=a.task_id
+         ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END, a.id DESC LIMIT 40",
         [],
     )?;
+    // 等決定的那幾筆，補上批准視窗要用的資訊（能不能「以後都允許」、要提醒的事）。
+    for r in rows.iter_mut().filter(|r| r["status"] == "pending") {
+        let args: Value = serde_json::from_str(r["args"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+        r["info"] = tools::approval_info(r["tool"].as_str().unwrap_or(""), &args, r["origin"].as_str().unwrap_or(""));
+    }
     Ok(Json(json!({"items": rows})))
 }
 
-/// 已永久允許讀取的資料夾清單（前端在設定裡顯示、可以撤銷）。
-async fn fs_approvals(State(state): St) -> ApiResult {
-    let items: Vec<Value> = tools::fs_approvals(&state.db).into_iter().map(|root| json!({"root": root})).collect();
-    Ok(Json(json!({"items": items})))
+/// 權限表：使用者允許過、之後不用再問的事。權限頁在這裡看、加、撤銷。
+async fn permissions(State(state): St) -> ApiResult {
+    Ok(Json(json!({"items": state.db.rows("SELECT id,kind,scope,created_at FROM permissions ORDER BY kind, scope", [])?})))
 }
 
-async fn fs_approval_delete(State(state): St, Json(body): Json<Value>) -> ApiResult {
-    let root = body["root"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("缺少 root"))?;
-    let removed = tools::remove_fs_approval(&state, root)?;
-    if removed {
-        Ok(Json(json!({"removed": true, "root": root})))
-    } else {
-        Err(ApiError(StatusCode::NOT_FOUND, "這個資料夾不在永久允許清單裡".into()))
+async fn permission_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
+    tools::allow(&state, body["kind"].as_str().unwrap_or(""), body["scope"].as_str().unwrap_or("")).map_err(|e| bad(&e))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn permission_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
+    if !tools::revoke(&state, id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "沒有這條權限".into()));
     }
+    Ok(Json(json!({"ok": true})))
+}
+
+// ───────────────────────── 記憶 ─────────────────────────
+
+async fn memories(State(state): St) -> ApiResult {
+    Ok(Json(json!({"items": state.db.rows("SELECT id,text,created_at FROM memories ORDER BY id", [])?})))
+}
+
+async fn memory_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
+    let res = tools::execute(&state, "remember", &body).map_err(|e| bad(&e))?;
+    Ok(Json(json!({"ok": true, "message": res})))
+}
+
+async fn memory_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
+    state.db.exec("DELETE FROM memories WHERE id=?1", [id])?;
+    state.notify(json!({"type": "memories"}));
+    Ok(Json(json!({"ok": true})))
+}
+
+// ───────────────────────── MCP server ─────────────────────────
+
+/// 新增 server 等於讓這台電腦執行一個指令，所以只收從這台電腦自己連進來的請求：
+/// 就算登入密語在區網被看走，也不能拿來在主機上跑程式。
+fn local_only(addr: &SocketAddr) -> Result<(), ApiError> {
+    if addr.ip().to_canonical().is_loopback() {
+        return Ok(());
+    }
+    Err(ApiError(StatusCode::FORBIDDEN, "新增或移除 MCP server 會在主機上執行指令，只能在執行 Link_X 的那台電腦上（用 127.0.0.1 開啟）操作。".into()))
+}
+
+async fn mcp_list(State(state): St, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> ApiResult {
+    Ok(Json(json!({"items": state.mcp.list(), "editable": local_only(&addr).is_ok()})))
+}
+
+async fn mcp_add(State(state): St, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(body): Json<Value>) -> ApiResult {
+    local_only(&addr)?;
+    let cfg = mcp::ServerConfig {
+        command: body["command"].as_str().unwrap_or("").trim().to_string(),
+        args: body["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+        ..Default::default()
+    };
+    let tools = state.mcp.add(body["name"].as_str().unwrap_or("").trim(), cfg).await.map_err(|e| bad(&e))?;
+    state.notify(json!({"type": "mcp"}));
+    Ok(Json(json!({"ok": true, "tools": tools})))
+}
+
+async fn mcp_test(State(state): St, Path(name): Path<String>) -> ApiResult {
+    let res = state.mcp.test(&name).await;
+    state.notify(json!({"type": "mcp"}));
+    Ok(Json(json!({"ok": true, "tools": res.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?})))
+}
+
+async fn mcp_remove(State(state): St, ConnectInfo(addr): ConnectInfo<SocketAddr>, Path(name): Path<String>) -> ApiResult {
+    local_only(&addr)?;
+    if !state.mcp.remove(&name).await? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "沒有這個 MCP server".into()));
+    }
+    state.notify(json!({"type": "mcp"}));
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn approval_decide(State(state): St, Path((id, decision)): Path<(i64, String)>) -> ApiResult {
