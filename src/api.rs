@@ -52,6 +52,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/logout", post(logout))
         .route("/state", get(get_state))
         .route("/thread", get(thread))
+        .route("/conversations", get(conversations).post(conversation_new))
+        .route("/conversations/{id}", axum::routing::patch(conversation_patch).delete(conversation_delete))
+        .route("/conversations/{id}/clear", post(conversation_clear))
         .route("/chat", post(chat))
         .route("/events", get(events))
         .route("/feed", get(feed))
@@ -66,6 +69,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tasks/{id}", axum::routing::delete(task_delete))
         .route("/approvals", get(approvals))
         .route("/approvals/{id}/{decision}", post(approval_decide))
+        .route("/fs-approvals", get(fs_approvals).delete(fs_approval_delete))
         .route("/models", get(models))
         .route("/settings", axum::routing::put(settings_put))
         .route("/transcribe", post(transcribe).layer(DefaultBodyLimit::max(25 * 1024 * 1024)));
@@ -156,7 +160,7 @@ async fn logout() -> Response {
 // ───────────────────────── 狀態與設定 ─────────────────────────
 
 async fn get_state(State(state): St) -> ApiResult {
-    let count = |sql: &str| state.db.rows(sql, []).map(|r| r.len()).unwrap_or(0);
+    let count = |sql: &str| state.db.count(sql, []).unwrap_or(0);
     Ok(Json(json!({
         "app_name": state.cfg.app_name,
         "model": state.model(),
@@ -167,8 +171,8 @@ async fn get_state(State(state): St) -> ApiResult {
         "auth_required": state.cfg.token.is_some(),
         "now": db::now(),
         "waiting": {
-            "approvals": count("SELECT id FROM approvals WHERE status='pending'"),
-            "reminders": count("SELECT id FROM reminders WHERE status='fired'"),
+            "approvals": count("SELECT COUNT(*) FROM approvals WHERE status='pending'"),
+            "reminders": count("SELECT COUNT(*) FROM reminders WHERE status='fired'"),
         }
     })))
 }
@@ -208,14 +212,82 @@ async fn models(State(state): St) -> ApiResult {
 
 // ───────────────────────── 對話 ─────────────────────────
 
+fn conv_exists(state: &AppState, id: i64) -> bool {
+    state.db.rows("SELECT id FROM conversations WHERE id=?1", [id]).map(|r| !r.is_empty()).unwrap_or(false)
+}
+
+async fn conversations(State(state): St) -> ApiResult {
+    let rows = state.db.rows(
+        "SELECT c.id, c.title, c.created_at, c.updated_at,
+                (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id AND m.role IN ('user','assistant')) AS count
+         FROM conversations c ORDER BY c.updated_at DESC, c.id DESC",
+        [],
+    )?;
+    Ok(Json(json!({"items": rows})))
+}
+
+async fn conversation_new(State(state): St) -> ApiResult {
+    let now = db::now();
+    let id = state.db.insert("INSERT INTO conversations(title,created_at,updated_at) VALUES('新對話',?1,?2)", params![now, now])?;
+    Ok(Json(json!({"id": id})))
+}
+
+async fn conversation_patch(State(state): St, Path(id): Path<i64>, Json(body): Json<Value>) -> ApiResult {
+    if !conv_exists(&state, id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到這個對話".into()));
+    }
+    let title = body["title"].as_str().unwrap_or("").trim();
+    if title.is_empty() || title.chars().count() > 80 {
+        return Err(bad("標題長度要 1 到 80 個字"));
+    }
+    state.db.exec("UPDATE conversations SET title=?2 WHERE id=?1", params![id, title])?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn conversation_clear(State(state): St, Path(id): Path<i64>) -> ApiResult {
+    if !conv_exists(&state, id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到這個對話".into()));
+    }
+    state.db.exec("DELETE FROM messages WHERE conversation_id=?1 AND role IN ('user','assistant','tool')", [id])?;
+    state.notify(json!({"type": "thread"}));
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn conversation_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
+    if !conv_exists(&state, id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到這個對話".into()));
+    }
+    // 對話、它的訊息、它還沒決定的批准請求一起刪，要嘛全刪要嘛都不動。
+    // 至少保留一個對話，刪到最後一個時自動補一個新的。
+    // ponytail: 這裡自己刪而不用外鍵 ON DELETE CASCADE，因為 SQLite 不能替舊資料庫的現有表格補外鍵，
+    // 新舊資料庫行為會不一樣。
+    let now = db::now();
+    state.db.with(|c| {
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM messages WHERE conversation_id=?1", [id])?;
+        tx.execute("DELETE FROM approvals WHERE conversation_id=?1 AND status='pending'", [id])?;
+        tx.execute("DELETE FROM conversations WHERE id=?1", [id])?;
+        tx.execute(
+            "INSERT INTO conversations(title,created_at,updated_at) SELECT '新對話',?1,?1 WHERE NOT EXISTS (SELECT 1 FROM conversations)",
+            [now],
+        )?;
+        tx.commit()
+    })?;
+    state.notify(json!({"type": "approvals"}));
+    state.notify(json!({"type": "conversations"}));
+    Ok(Json(json!({"ok": true})))
+}
+
 async fn thread(State(state): St, Query(q): Query<std::collections::HashMap<String, String>>) -> ApiResult {
     let before: i64 = q.get("before").and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
     let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(80).clamp(1, 300);
+    let conv: i64 = q.get("conversation_id").and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut rows = state.db.rows(
         "SELECT id,role,content,created_at FROM messages
-         WHERE id<?1 AND (role IN ('user','event') OR (role='assistant' AND content!=''))
-         ORDER BY id DESC LIMIT ?2",
-        params![before, limit],
+         WHERE id<?1 AND (conversation_id=?2 OR conversation_id IS NULL)
+           AND (role IN ('user','event') OR (role='assistant' AND content!=''))
+         ORDER BY id DESC LIMIT ?3",
+        params![before, conv, limit],
     )?;
     rows.reverse();
     for r in rows.iter_mut() {
@@ -236,9 +308,13 @@ async fn chat(State(state): St, Json(body): Json<Value>) -> Result<Response, Api
     if text.chars().count() > 20_000 {
         return Err(bad("訊息太長（上限 20,000 字）"));
     }
+    let conv: i64 = body["conversation_id"].as_i64().unwrap_or(1);
+    if !conv_exists(&state, conv) {
+        return Err(bad("找不到這個對話"));
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     // 在獨立的工作裡跑，頁面關掉也會跑完並存檔。
-    tokio::spawn(agent::run_chat(state, text, tx));
+    tokio::spawn(agent::run_chat(state, conv, text, tx));
     let stream = async_stream::stream! {
         while let Some(v) = rx.recv().await {
             yield Ok::<_, Infallible>(Event::default().data(v.to_string()));
@@ -379,6 +455,11 @@ async fn task_cancel(State(state): St, Path(id): Path<i64>) -> ApiResult {
         "UPDATE tasks SET status='cancelled', updated_at=?2 WHERE id=?1 AND status IN ('queued','running')",
         params![id, db::now()],
     )?;
+    // 正在跑的就真的停下來，把閘道的額度還回去。
+    let running = state.running_task.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(running_id, _)| *running_id == id);
+    if let Some((_, handle)) = running {
+        handle.abort();
+    }
     state.notify(json!({"type": "tasks"}));
     Ok(Json(json!({"ok": true})))
 }
@@ -398,12 +479,32 @@ async fn approvals(State(state): St) -> ApiResult {
     Ok(Json(json!({"items": rows})))
 }
 
+/// 已永久允許讀取的資料夾清單（前端在設定裡顯示、可以撤銷）。
+async fn fs_approvals(State(state): St) -> ApiResult {
+    let items: Vec<Value> = tools::fs_approvals(&state.db).into_iter().map(|root| json!({"root": root})).collect();
+    Ok(Json(json!({"items": items})))
+}
+
+async fn fs_approval_delete(State(state): St, Json(body): Json<Value>) -> ApiResult {
+    let root = body["root"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("缺少 root"))?;
+    let removed = tools::remove_fs_approval(&state, root)?;
+    if removed {
+        Ok(Json(json!({"removed": true, "root": root})))
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, "這個資料夾不在永久允許清單裡".into()))
+    }
+}
+
 async fn approval_decide(State(state): St, Path((id, decision)): Path<(i64, String)>) -> ApiResult {
-    let approve = match decision.as_str() {
-        "approve" => true,
-        "reject" => false,
-        _ => return Err(bad("只能 approve 或 reject")),
-    };
-    let out = tools::decide(&state, id, approve).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    if !matches!(decision.as_str(), "approve" | "approve_always" | "reject") {
+        return Err(bad("只能 approve、approve_always 或 reject"));
+    }
+    let out = tools::decide(&state, id, &decision).await.map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    // 對話裡提出的請求決定後，把結果接回原對話，讓模型繼續回答。
+    if let (Some(conv), Some(message_id), Some(call_id)) = (out["conversation_id"].as_i64(), out["message_id"].as_i64(), out["tool_call_id"].as_str()) {
+        let status = out["status"].as_str().unwrap_or("").to_string();
+        let result = out["result"].as_str().unwrap_or("").to_string();
+        tokio::spawn(agent::resume_after_decision(state.clone(), conv, message_id, call_id.to_string(), status, result));
+    }
     Ok(Json(out))
 }

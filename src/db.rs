@@ -12,13 +12,20 @@ const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS conversations(
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  title      TEXT NOT NULL DEFAULT '新對話',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages(
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  role         TEXT NOT NULL,              -- user | assistant | tool | event
-  content      TEXT NOT NULL DEFAULT '',
-  tool_calls   TEXT,                       -- assistant 才有，JSON 陣列
-  tool_call_id TEXT,                       -- tool 才有
-  created_at   INTEGER NOT NULL
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  role           TEXT NOT NULL,              -- user | assistant | tool | event
+  content        TEXT NOT NULL DEFAULT '',
+  tool_calls     TEXT,                       -- assistant 才有，JSON 陣列
+  tool_call_id   TEXT,                       -- tool 才有
+  conversation_id INTEGER,                   -- NULL 代表背景事件，所有對話都看得到
+  created_at     INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS reminders(
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -49,15 +56,18 @@ CREATE TABLE IF NOT EXISTS tasks(
   updated_at   INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS approvals(
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  tool       TEXT NOT NULL,
-  summary    TEXT NOT NULL,
-  args       TEXT NOT NULL,                    -- JSON
-  origin     TEXT NOT NULL,                    -- chat | brief
-  status     TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | rejected | failed
-  result     TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL,
-  decided_at INTEGER
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool           TEXT NOT NULL,
+  summary        TEXT NOT NULL,
+  args           TEXT NOT NULL,                -- JSON
+  origin         TEXT NOT NULL,                -- chat | brief
+  status         TEXT NOT NULL DEFAULT 'pending', -- pending | running | approved | rejected | failed
+  result         TEXT NOT NULL DEFAULT '',
+  conversation_id INTEGER,                     -- chat 來源才有，決定後用來接續對話
+  message_id     INTEGER,                      -- chat 來源才有，提出這個呼叫的 assistant 訊息
+  tool_call_id   TEXT,                         -- chat 來源才有，對應 assistant 的 tool_calls
+  created_at     INTEGER NOT NULL,
+  decided_at     INTEGER
 );
 CREATE TABLE IF NOT EXISTS feed(
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,6 +91,23 @@ impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        // 舊資料庫的 messages 還沒有 conversation_id：補上欄位，原有的對話歸入第一個對話。
+        // 事件維持 NULL（所有對話都看得到）。欄位不設預設值，每個 INSERT 都要自己寫清楚。
+        if add_column(&conn, "messages", "conversation_id", "INTEGER")? {
+            conn.execute("UPDATE messages SET conversation_id=1 WHERE role!='event'", [])?;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO conversations(id,title,created_at,updated_at) VALUES(1,'對話',strftime('%s','now'),strftime('%s','now'))",
+            [],
+        )?;
+        add_column(&conn, "approvals", "conversation_id", "INTEGER")?;
+        add_column(&conn, "approvals", "message_id", "INTEGER")?;
+        add_column(&conn, "approvals", "tool_call_id", "TEXT")?;
+        // 上次關機時執行到一半的批准：不確定做完沒有，不能自動重做（可能是寫入）。
+        conn.execute(
+            "UPDATE approvals SET status='failed', result='程式在執行途中被關閉，不確定有沒有完成', decided_at=strftime('%s','now') WHERE status='running'",
+            [],
+        )?;
         // 上次關機時還在跑的任務，重新排隊。
         conn.execute("UPDATE tasks SET status='queued' WHERE status='running'", [])?;
         Ok(Db(Arc::new(Mutex::new(conn))))
@@ -98,6 +125,11 @@ impl Db {
 
     pub fn exec(&self, sql: &str, params: impl Params) -> Result<usize, String> {
         self.with(|c| c.execute(sql, params))
+    }
+
+    /// 回傳單一整數的查詢，例如 `SELECT COUNT(*) …`。
+    pub fn count(&self, sql: &str, params: impl Params) -> Result<i64, String> {
+        self.with(|c| c.query_row(sql, params, |r| r.get(0)))
     }
 
     /// 執行 INSERT 並回傳新的 id。
@@ -128,6 +160,16 @@ impl Db {
         )
         .map(|_| ())
     }
+}
+
+/// 舊資料庫缺這個欄位就補上。回傳是否真的新增了。
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt.query_map([], |r| r.get::<_, String>(1))?.any(|name| name.as_deref() == Ok(column));
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+    }
+    Ok(!exists)
 }
 
 /// 把查詢結果轉成 JSON 物件陣列，欄位名就是 key。

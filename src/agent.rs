@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::AppState;
 use crate::db;
-use crate::llm::{ChatOpts, Chunk};
+use crate::llm::{ChatOpts, Chunk, LlmError};
 use crate::tools::{self, Origin};
 
 /// 一輪對話最多連續呼叫幾次模型（每次工具呼叫算一次）。
@@ -77,7 +77,7 @@ pub fn snapshot(state: &AppState) -> String {
             out.push_str(&format!("#{} {}\n", a["id"], a["summary"].as_str().unwrap_or("")));
         }
     }
-    let decided = rows("SELECT summary,status FROM approvals WHERE status!='pending' ORDER BY decided_at DESC LIMIT 5");
+    let decided = rows("SELECT summary,status FROM approvals WHERE status IN ('approved','rejected','failed') ORDER BY decided_at DESC LIMIT 5");
     if !decided.is_empty() {
         out.push_str("[最近的批准結果]\n");
         for a in &decided {
@@ -93,6 +93,11 @@ pub fn snapshot(state: &AppState) -> String {
 }
 
 fn system_prompt(state: &AppState) -> String {
+    let mcp_note = if state.mcp.specs().is_empty() {
+        "沒有連接 MCP 工具時，不要假裝能上網或讀取使用者的信件、行事曆或檔案。".to_string()
+    } else {
+        "名稱以 mcp__ 開頭的是 MCP 工具。讀檔案或列資料夾時，使用者第一次看某個資料夾會先問他「單次同意」或「以後都允許」，已永久允許的資料夾不再問；寫入、移動、刪除檔案每次都會先問。送出後請使用者到「等你決定」按按鈕，不要說已經執行。".to_string()
+    };
     format!(
         "你是「{name}」，使用者的個人助理。一律用繁體中文（台灣用語）回答，除非使用者要求別的語言。回答簡短直接，不要客套。\n\
          {now}\n\n\
@@ -102,7 +107,7 @@ fn system_prompt(state: &AppState) -> String {
          - 需要較長篇幅的寫作、整理、規劃，用 start_task 交給背景執行，並告訴使用者完成後會通知。簡短的問題直接回答。\n\
          - save_note 要等使用者批准才會執行。送出後請使用者到「等你決定」按批准，不要說已經存好。\n\
          - 工具回報失敗時，照實告訴使用者原因，不要假裝成功。\n\
-         - 你不能上網，也讀不到使用者的信件、行事曆或檔案。不知道的事就說不知道。\n\
+         - {mcp_note} 不知道的事就說不知道。\n\
          - 工具成功後用一句話確認結果即可。\n\n\
          目前狀態：\n{snap}",
         name = state.cfg.app_name,
@@ -111,24 +116,28 @@ fn system_prompt(state: &AppState) -> String {
     )
 }
 
-/// 從資料庫取出最近的對話，整理成模型接受的順序。
-fn history(state: &AppState) -> Vec<Value> {
+/// 從資料庫取出某個對話的最近訊息，整理成模型接受的順序。
+fn history(state: &AppState, conversation_id: i64) -> Vec<Value> {
     let mut rows = state
         .db
         .rows(
             "SELECT role,content,tool_calls,tool_call_id FROM messages
-             WHERE role IN ('user','assistant','tool') ORDER BY id DESC LIMIT 120",
-            [],
+             WHERE conversation_id=?1 AND role IN ('user','assistant','tool') ORDER BY id DESC LIMIT 120",
+            [conversation_id],
         )
         .unwrap_or_default();
+    // 超過預算就停，但至少留到最近一則使用者訊息：不能把一組工具呼叫從中間切斷，
+    // 否則後面的檢查會把整組丟掉，模型就什麼都看不到。
     let mut used = 0usize;
     let mut keep = 0usize;
+    let mut has_user = false;
     for r in &rows {
         used += r["content"].as_str().map(str::len).unwrap_or(0) + r["tool_calls"].as_str().map(str::len).unwrap_or(0);
-        if used > HISTORY_BUDGET && keep > 0 {
+        if used > HISTORY_BUDGET && has_user {
             break;
         }
         keep += 1;
+        has_user |= r["role"] == "user";
     }
     rows.truncate(keep);
     rows.reverse();
@@ -183,9 +192,9 @@ fn history(state: &AppState) -> Vec<Value> {
     out
 }
 
-fn tools_unsupported(err: &str) -> bool {
-    let low = err.to_lowercase();
-    err.contains("400") && (low.contains("tool") || low.contains("function"))
+fn tools_unsupported(err: &LlmError) -> bool {
+    let low = err.message.to_lowercase();
+    err.status == Some(400) && (low.contains("tool") || low.contains("function"))
 }
 
 /// 把 Markdown 壓成一行純文字，給清單預覽用。
@@ -206,29 +215,92 @@ fn plain_preview(md: &str, max: usize) -> String {
 }
 
 /// 處理使用者送來的一句話。進度用 `tx` 串流回前端；即使前端斷線也會跑完並存檔。
-pub async fn run_chat(state: Arc<AppState>, text: String, tx: UnboundedSender<Value>) {
+pub async fn run_chat(state: Arc<AppState>, conversation_id: i64, text: String, tx: UnboundedSender<Value>) {
     let _guard = state.chat_lock.lock().await;
     let now = db::now();
-    let fail = |msg: String| {
-        let _ = tx.send(json!({"type": "error", "message": msg}));
-    };
-
-    match state.db.insert("INSERT INTO messages(role,content,created_at) VALUES('user',?1,?2)", params![text, now]) {
-        Ok(id) => {
-            let _ = tx.send(json!({"type": "user", "id": id, "created_at": now}));
+    let run = async {
+        let id = state.db.insert(
+            "INSERT INTO messages(role,content,conversation_id,created_at) VALUES('user',?1,?2,?3)",
+            params![text, conversation_id, now],
+        )?;
+        let _ = tx.send(json!({"type": "user", "id": id, "created_at": now}));
+        // 第一句就當對話標題；之後更新最後活動時間。
+        let first = state.db.count("SELECT COUNT(*) FROM messages WHERE conversation_id=?1 AND role='user'", [conversation_id])? == 1;
+        if first {
+            let title: String = text.trim().chars().take(24).collect();
+            state.db.exec("UPDATE conversations SET title=?2, updated_at=?3 WHERE id=?1", params![conversation_id, title, now])?;
+        } else {
+            state.db.exec("UPDATE conversations SET updated_at=?2 WHERE id=?1", params![conversation_id, now])?;
         }
-        Err(e) => return fail(e),
+        run_rounds(&state, conversation_id, &tx).await
+    };
+    if let Err(e) = run.await {
+        let _ = tx.send(json!({"type": "error", "message": e}));
     }
+}
 
-    let tool_specs = tools::specs(&[]);
+/// 批准決定後接續對話：把真正的工具結果存成 tool 訊息，再讓模型繼續回答。
+/// `message_id` 是當初提出這個呼叫的 assistant 訊息。
+/// 沒有 SSE 觀眾，進度和錯誤都寫成對話串事件，前端收到通知會重新載入。
+pub async fn resume_after_decision(state: Arc<AppState>, conversation_id: i64, message_id: i64, tool_call_id: String, status: String, result: String) {
+    let _guard = state.chat_lock.lock().await;
+    // 等待期間使用者已經接著聊，或對話被刪了：結果不能插進後面的對話裡。
+    // 使用者仍然看得到決定（對話串事件），模型也看得到（系統提示的「最近的批准結果」）。
+    let last = state
+        .db
+        .rows(
+            "SELECT id,tool_calls FROM messages WHERE conversation_id=?1 AND role IN ('user','assistant') ORDER BY id DESC LIMIT 1",
+            [conversation_id],
+        )
+        .unwrap_or_default();
+    let Some(asked) = last.first().filter(|m| m["id"].as_i64() == Some(message_id)) else { return };
+
+    let text = match status.as_str() {
+        "approved" => result,
+        "rejected" => "使用者拒絕了這個工具請求，沒有執行。".to_string(),
+        _ => format!("使用者批准了，但執行失敗：{result}"),
+    };
+    let run = async {
+        state.db.insert(
+            "INSERT INTO messages(role,content,tool_call_id,conversation_id,created_at) VALUES('tool',?1,?2,?3,?4)",
+            params![text, tool_call_id, conversation_id, db::now()],
+        )?;
+        // 同一則訊息裡還有別的呼叫在等批准：每個呼叫都有結果了，才讓模型繼續。
+        let calls: Vec<Value> = asked["tool_calls"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let answered = state.db.rows(
+            "SELECT tool_call_id FROM messages WHERE conversation_id=?1 AND role='tool' AND id>?2",
+            params![conversation_id, message_id],
+        )?;
+        if !calls.iter().all(|c| answered.iter().any(|t| t["tool_call_id"] == c["id"])) {
+            return Ok(());
+        }
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        run_rounds(&state, conversation_id, &tx).await
+    };
+    if let Err(e) = run.await {
+        state.thread_event(Some(conversation_id), json!({"type": "error", "message": e}));
+    }
+}
+
+/// 對話迴圈：重複呼叫模型、執行工具，直到模型不再要工具。
+/// 需要批准的工具只送出請求；這一輪的其他工具照常執行，然後停下來等，
+/// 全部決定後由 `resume_after_decision` 接續。
+async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedSender<Value>) -> Result<(), String> {
+    let tool_specs = tools::specs(state, &[]);
     let model = state.model();
     let effort = state.reasoning_effort();
     let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref() };
+    let save_tool_result = |call_id: &str, text: &str| {
+        state.db.insert(
+            "INSERT INTO messages(role,content,tool_call_id,conversation_id,created_at) VALUES('tool',?1,?2,?3,?4)",
+            params![text, call_id, conversation_id, db::now()],
+        )
+    };
 
     let mut use_tools = true;
     for _ in 0..MAX_ROUNDS {
-        let mut msgs = vec![json!({"role": "system", "content": system_prompt(&state)})];
-        msgs.extend(history(&state));
+        let mut msgs = vec![json!({"role": "system", "content": system_prompt(state)})];
+        msgs.extend(history(state, conversation_id));
 
         let call = |with_tools: bool| {
             let txc = tx.clone();
@@ -248,24 +320,20 @@ pub async fn run_chat(state: Arc<AppState>, text: String, tx: UnboundedSender<Va
                 reply = call(false).await;
             }
         }
-        let reply = match reply {
-            Ok(r) => r,
-            Err(e) => return fail(e),
-        };
+        let reply = reply?;
 
         if reply.tool_calls.is_empty() {
             let content = reply.content.trim();
             if content.is_empty() {
-                return fail("模型這次沒有回任何內容。再試一次，或到設定換一個模型。".into());
+                return Err("模型這次沒有回任何內容。再試一次，或到設定換一個模型。".into());
             }
-            match state.db.insert("INSERT INTO messages(role,content,created_at) VALUES('assistant',?1,?2)", params![content, db::now()]) {
-                Ok(id) => {
-                    let _ = tx.send(json!({"type": "done", "id": id}));
-                    state.notify(json!({"type": "thread"}));
-                }
-                Err(e) => fail(e),
-            }
-            return;
+            let id = state.db.insert(
+                "INSERT INTO messages(role,content,conversation_id,created_at) VALUES('assistant',?1,?2,?3)",
+                params![content, conversation_id, db::now()],
+            )?;
+            let _ = tx.send(json!({"type": "done", "id": id}));
+            state.notify(json!({"type": "thread"}));
+            return Ok(());
         }
 
         // 模型要用工具：先存它的要求，再逐一執行並存結果。
@@ -274,46 +342,44 @@ pub async fn run_chat(state: Arc<AppState>, text: String, tx: UnboundedSender<Va
             .iter()
             .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}))
             .collect();
-        if let Err(e) = state.db.insert(
-            "INSERT INTO messages(role,content,tool_calls,created_at) VALUES('assistant',?1,?2,?3)",
-            params![reply.content.trim(), Value::Array(calls_json).to_string(), db::now()],
-        ) {
-            return fail(e);
-        }
+        let message_id = state.db.insert(
+            "INSERT INTO messages(role,content,tool_calls,conversation_id,created_at) VALUES('assistant',?1,?2,?3,?4)",
+            params![reply.content.trim(), Value::Array(calls_json).to_string(), conversation_id, db::now()],
+        )?;
         let _ = tx.send(json!({"type": "round"}));
 
+        let mut waiting = false;
         for call in &reply.tool_calls {
-            let outcome = match serde_json::from_str::<Value>(&call.arguments) {
-                Err(_) => Err("工具參數不是合法的 JSON".to_string()),
-                Ok(args) => {
-                    if tools::needs_approval(&call.name, Origin::Chat) {
-                        tools::request_approval(&state, &call.name, &args, Origin::Chat).map(|id| {
-                            let _ = tx.send(json!({"type": "approval", "approval_id": id, "summary": tools::summary(&call.name, &args)}));
-                            format!("已送出請求 #{id}，等使用者批准後才會執行。現在還沒有完成。")
-                        })
-                    } else {
-                        let sum = tools::summary(&call.name, &args);
-                        let res = tools::execute(&state, &call.name, &args);
-                        let ev = json!({"type": "tool", "ok": res.is_ok(), "summary": sum, "detail": res.clone().err()});
-                        state.thread_event(ev.clone());
-                        let _ = tx.send(ev);
-                        res
+            let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+                save_tool_result(&call.id, "失敗：工具參數不是合法的 JSON")?;
+                continue;
+            };
+            if tools::needs_approval(state, &call.name, &args, Origin::Chat) {
+                // 需要批准：只送出請求。不要寫假的 tool 結果，否則模型會以為沒執行、又重送一筆。
+                let asked = tools::ChatCall { conversation_id, message_id, tool_call_id: &call.id };
+                match tools::request_approval(state, &call.name, &args, Origin::Chat, Some(asked)) {
+                    Ok(id) => {
+                        let _ = tx.send(json!({"type": "approval", "approval_id": id, "summary": tools::summary(&call.name, &args)}));
+                        waiting = true;
+                    }
+                    Err(e) => {
+                        save_tool_result(&call.id, &format!("失敗：{e}"))?;
                     }
                 }
-            };
-            let result_text = match outcome {
-                Ok(s) => s,
-                Err(e) => format!("失敗：{e}"),
-            };
-            if let Err(e) = state.db.insert(
-                "INSERT INTO messages(role,content,tool_call_id,created_at) VALUES('tool',?1,?2,?3)",
-                params![result_text, call.id, db::now()],
-            ) {
-                return fail(e);
+                continue;
             }
+            let sum = tools::summary(&call.name, &args);
+            let res = tools::execute_async(state, &call.name, &args).await;
+            let ev = json!({"type": "tool", "ok": res.is_ok(), "summary": sum, "detail": res.clone().err()});
+            state.thread_event(Some(conversation_id), ev.clone());
+            let _ = tx.send(ev);
+            save_tool_result(&call.id, &res.unwrap_or_else(|e| format!("失敗：{e}")))?;
+        }
+        if waiting {
+            return Ok(());
         }
     }
-    fail("這一輪用了太多次工具，先停在這裡。可以再說一次你要的結果。".into());
+    Err("這一輪用了太多次工具，先停在這裡。可以再說一次你要的結果。".into())
 }
 
 /// 產生每日摘要，放進動態；之後視情況提出最多兩個建議動作（要使用者批准）。
@@ -343,9 +409,13 @@ pub async fn run_brief(state: Arc<AppState>) -> Result<(), String> {
     }
     state.feed_add("brief", &format!("{} 的摘要", Local::now().format("%m/%d")), body, None);
 
-    // 有東西可以推進、而且待批准的不多時，才讓助理主動提建議。
-    let has_material = snap.contains('#');
-    let pending = state.db.rows("SELECT id FROM approvals WHERE status='pending'", []).map(|r| r.len()).unwrap_or(0);
+    // 有東西可以推進（進行中的目標、還沒完成的提醒）、而且待批准的不多時，才讓助理主動提建議。
+    let has_material = state
+        .db
+        .count("SELECT (SELECT COUNT(*) FROM goals WHERE status='active') + (SELECT COUNT(*) FROM reminders WHERE status IN ('pending','fired'))", [])
+        .unwrap_or(0)
+        > 0;
+    let pending = state.db.count("SELECT COUNT(*) FROM approvals WHERE status='pending'", []).unwrap_or(0);
     if has_material && pending < 3 {
         let ask = vec![
             msgs[0].clone(),
@@ -355,11 +425,13 @@ pub async fn run_brief(state: Arc<AppState>) -> Result<(), String> {
                  沒有明顯該做的事，就只回答「無」，不要勉強提。\n\n{snap}"
             )}),
         ];
-        let proposal_tools = tools::specs(&["add_reminder", "start_task"]);
+        let proposal_tools = tools::specs(&state, &["add_reminder", "start_task"]);
         if let Ok(r) = state.llm.chat(&opts, &ask, Some(&proposal_tools), |_| {}).await {
             for call in r.tool_calls.iter().take(2) {
-                if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
-                    let _ = tools::request_approval(&state, &call.name, &args, Origin::Brief);
+                if let Ok(args) = serde_json::from_str::<Value>(&call.arguments)
+                    && let Err(e) = tools::request_approval(&state, &call.name, &args, Origin::Brief, None)
+                {
+                    eprintln!("摘要的建議沒有送出：{e}");
                 }
             }
         }
@@ -397,7 +469,7 @@ pub async fn run_task(state: Arc<AppState>, id: i64, title: String, instructions
         }
         other => {
             let err = match other {
-                Err(e) => e,
+                Err(e) => e.message,
                 Ok(_) => "模型沒有產生內容".to_string(),
             };
             let n = state
@@ -411,7 +483,7 @@ pub async fn run_task(state: Arc<AppState>, id: i64, title: String, instructions
         }
     };
     state.feed_add("task", &feed_title, &feed_body, Some(id));
-    state.thread_event(json!({"type": "task", "task_id": id, "title": title, "ok": ok}));
+    state.thread_event(None, json!({"type": "task", "task_id": id, "title": title, "ok": ok}));
     state.notify(json!({"type": "tasks"}));
 }
 
@@ -427,7 +499,9 @@ mod tests {
 
     #[test]
     fn detects_models_without_tools() {
-        assert!(tools_unsupported("模型閘道回應 400：gemma3:1b does not support tools"));
-        assert!(!tools_unsupported("金鑰無效、過期或已撤銷（401）。"));
+        let err = |status, message: &str| LlmError { status, message: message.into() };
+        assert!(tools_unsupported(&err(Some(400), "模型閘道回應 400：gemma3:1b does not support tools")));
+        assert!(!tools_unsupported(&err(Some(401), "金鑰無效、過期或已撤銷（401）。")));
+        assert!(!tools_unsupported(&err(None, "回應串流中斷：tool 400")));
     }
 }

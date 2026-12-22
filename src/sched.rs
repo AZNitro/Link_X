@@ -35,7 +35,7 @@ fn fire_reminders(state: &Arc<AppState>) {
             continue;
         }
         state.feed_add("reminder", &format!("提醒：{text}"), "", Some(id));
-        state.thread_event(json!({"type": "reminder", "reminder_id": id, "text": text}));
+        state.thread_event(None, json!({"type": "reminder", "reminder_id": id, "text": text}));
         state.notify(json!({"type": "reminder_fired", "id": id, "text": text}));
     }
 }
@@ -80,5 +80,7 @@ fn start_next_task(state: &Arc<AppState>) {
     state.notify(json!({"type": "tasks"}));
     let title = t["title"].as_str().unwrap_or("").to_string();
     let instructions = t["instructions"].as_str().unwrap_or("").to_string();
-    tokio::spawn(agent::run_task(state.clone(), id, title, instructions));
+    let handle = tokio::spawn(agent::run_task(state.clone(), id, title, instructions));
+    // 留著中止把手，使用者取消時才能真的停下它。
+    *state.running_task.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, handle.abort_handle()));
 }

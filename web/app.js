@@ -134,7 +134,8 @@ function md(src) {
 // ── 狀態 ──
 const S = {
   info: null, items: [], more: false,
-  approvals: [], tasks: [], reminders: [], goals: [], feed: [],
+  approvals: [], fsApprovals: [], tasks: [], reminders: [], goals: [], feed: [],
+  conversations: [], convId: Number(store.get('conv', '1')) || 1,
   streaming: false, pendingUser: null, liveText: '', thinking: false, error: null,
   openTasks: new Set(),
 };
@@ -163,10 +164,17 @@ function smallBtn(label, onclick, kind) {
   const extra = kind === true ? ' btn-primary' : kind === 'quiet' ? ' btn-quiet' : '';
   return el('button', { class: `btn btn-small${extra}`, type: 'button', text: label, onclick });
 }
-const decide = (id, yes) => act(async () => {
-  const r = await api('POST', `/api/approvals/${id}/${yes ? 'approve' : 'reject'}`);
+const FS_READ_TOOLS = new Set(['read_file', 'read_text_file', 'read_media_file', 'read_multiple_files', 'list_directory', 'list_directory_with_sizes', 'directory_tree', 'search_files', 'get_file_info']);
+const isFsReadApproval = (a) => {
+  if (!a || !a.tool || !a.tool.startsWith('mcp__filesystem__')) return false;
+  if (!FS_READ_TOOLS.has(a.tool.slice('mcp__filesystem__'.length))) return false;
+  try { return Object.keys(JSON.parse(typeof a.args === 'string' ? a.args : '{}')).some((k) => k === 'path' || k === 'paths'); }
+  catch { return false; }
+};
+const decide = (id, decision) => act(async () => {
+  const r = await api('POST', `/api/approvals/${id}/${decision}`);
   if (r.status === 'failed') toast(`批准了，但沒做成：${r.result}`);
-  await Promise.all([loadApprovals(), loadThread()]);
+  await Promise.all([loadApprovals(), loadFsApprovals(), loadThread()]);
 });
 const doneReminder = (id) => act(async () => { await api('POST', `/api/reminders/${id}/done`); await loadReminders(); renderThread(); });
 
@@ -177,9 +185,12 @@ function renderEvent(ev) {
     case 'approval': {
       const a = S.approvals.find((x) => x.id === ev.approval_id);
       if (a && a.status === 'pending') {
+        const acts = [smallBtn('批准', () => decide(a.id, 'approve'), true)];
+        if (isFsReadApproval(a)) acts.push(smallBtn('以後都允許這個資料夾', () => decide(a.id, 'approve_always')));
+        acts.push(smallBtn('拒絕', () => decide(a.id, 'reject')));
         return el('div', { class: 'note waiting' },
           el('span', {}, el('mark', { text: '等你決定' }), ` ${ev.summary}`),
-          el('span', { class: 'acts' }, smallBtn('批准', () => decide(a.id, true), true), smallBtn('拒絕', () => decide(a.id, false))));
+          el('span', { class: 'acts' }, ...acts));
       }
       return note('', '·', `請你決定：${ev.summary}`);
     }
@@ -187,6 +198,8 @@ function renderEvent(ev) {
       if (ev.status === 'approved') return note('ok', '✓', `你批准了：${ev.summary}`);
       if (ev.status === 'rejected') return note('', '–', `你拒絕了：${ev.summary}`);
       return note('bad', '✕', `你批准了，但沒做成：${ev.summary}。${ev.result}`);
+    case 'error':
+      return note('bad', '✕', `沒有接著回答：${ev.message}`);
     case 'task':
       return note(ev.ok ? 'ok' : 'bad', ev.ok ? '✓' : '✕', `${ev.ok ? '任務完成' : '任務失敗'}：${ev.title}`,
         el('span', { class: 'acts' }, smallBtn(ev.ok ? '看結果' : '看原因', () => { S.openTasks.add(ev.task_id); go('tasks'); renderTasks(); })));
@@ -248,7 +261,7 @@ function renderLive() {
 
 async function loadThread() {
   const limit = Math.min(300, Math.max(80, S.items.length + 10));
-  const r = await api('GET', `/api/thread?limit=${limit}`);
+  const r = await api('GET', `/api/thread?conversation_id=${S.convId}&limit=${limit}`);
   S.items = r.items; S.more = r.more;
   renderThread();
 }
@@ -256,10 +269,53 @@ async function loadOlder() {
   if (!S.items.length) return;
   const t = threadBox();
   const before = t.scrollHeight;
-  const r = await api('GET', `/api/thread?limit=80&before=${S.items[0].id}`);
+  const r = await api('GET', `/api/thread?conversation_id=${S.convId}&limit=80&before=${S.items[0].id}`);
   S.items = [...r.items, ...S.items]; S.more = r.more;
   renderThread();
   t.scrollTop += t.scrollHeight - before; // 留在原本看的位置
+}
+
+// ── 對話清單：切換、新建、清除、刪除、改名 ──
+async function loadConversations() {
+  S.conversations = (await api('GET', '/api/conversations')).items;
+  if (!S.conversations.some((c) => c.id === S.convId)) S.convId = S.conversations[0]?.id || 1;
+  store.set('conv', String(S.convId));
+  const sel = $('conv-select');
+  sel.replaceChildren(...S.conversations.map((c) => el('option', {
+    value: String(c.id), text: c.count ? `${c.title}（${c.count}）` : c.title, selected: c.id === S.convId,
+  })));
+}
+async function switchConversation(id) {
+  if (S.streaming || id === S.convId) return;
+  S.convId = id; S.items = []; S.more = false; S.pendingUser = null; S.liveText = '';
+  store.set('conv', String(id));
+  await Promise.all([loadConversations(), loadThread()]);
+  scrollBottom();
+}
+async function newConversation() {
+  if (S.streaming) return;
+  const r = await api('POST', '/api/conversations', {});
+  S.convId = r.id;
+  await Promise.all([loadConversations(), loadThread()]);
+  scrollBottom();
+  $('input').focus();
+}
+async function clearConversation() {
+  if (S.streaming || !confirm('清除這個對話的全部訊息？這個動作不能復原。')) return;
+  await api('POST', `/api/conversations/${S.convId}/clear`, {});
+  await Promise.all([loadConversations(), loadThread()]);
+}
+async function deleteConversation() {
+  if (S.streaming || !confirm('刪除這個對話？訊息會一起刪掉，不能復原。')) return;
+  await api('DELETE', `/api/conversations/${S.convId}`);
+  await Promise.all([loadConversations(), loadThread()]);
+}
+async function renameConversation() {
+  const cur = S.conversations.find((c) => c.id === S.convId);
+  const title = prompt('對話標題', cur?.title || '');
+  if (title == null || !title.trim()) return;
+  await api('PATCH', `/api/conversations/${S.convId}`, { title: title.trim() });
+  await loadConversations();
 }
 
 function setBusy(b) {
@@ -290,7 +346,7 @@ async function send(text) {
   };
 
   try {
-    const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, conversation_id: S.convId }) });
     if (r.status === 401) { showLogin(); return; }
     if (!r.ok) { const d = await r.json().catch(() => null); throw new Error(d?.error || `伺服器回應 ${r.status}`); }
     const reader = r.body.getReader();
@@ -342,10 +398,15 @@ function renderFeed() {
 function renderApprovals() {
   const pending = S.approvals.filter((a) => a.status === 'pending');
   $('approvals-block').hidden = !pending.length;
-  $('approvals-list').replaceChildren(...pending.map((a) => el('div', { class: 'row waiting' },
-    el('div', { class: 'row-title', text: a.summary }),
-    el('div', { class: 'row-body', text: a.origin === 'brief' ? '助理主動提出的建議' : '你在對話裡要求的，執行前先確認' }),
-    el('div', { class: 'row-acts' }, smallBtn('批准', () => decide(a.id, true), true), smallBtn('拒絕', () => decide(a.id, false))))));
+  $('approvals-list').replaceChildren(...pending.map((a) => {
+    const acts = [smallBtn('批准', () => decide(a.id, 'approve'), true)];
+    if (isFsReadApproval(a)) acts.push(smallBtn('以後都允許這個資料夾', () => decide(a.id, 'approve_always')));
+    acts.push(smallBtn('拒絕', () => decide(a.id, 'reject')));
+    return el('div', { class: 'row waiting' },
+      el('div', { class: 'row-title', text: a.summary }),
+      el('div', { class: 'row-body', text: a.origin === 'brief' ? '助理主動提出的建議' : '你在對話裡要求的，執行前先確認' }),
+      el('div', { class: 'row-acts' }, ...acts));
+  }));
   setCount('tasks', pending.length);
 }
 
@@ -431,6 +492,21 @@ function setCount(which, n) {
 
 const loadFeed = async () => { S.feed = (await api('GET', '/api/feed')).items; renderFeed(); };
 const loadApprovals = async () => { S.approvals = (await api('GET', '/api/approvals')).items; renderApprovals(); };
+const loadFsApprovals = async () => { S.fsApprovals = (await api('GET', '/api/fs-approvals')).items; renderFsApprovals(); };
+function renderFsApprovals() {
+  const box = $('fs-approvals-list');
+  if (!box) return;
+  if (!S.fsApprovals || !S.fsApprovals.length) {
+    box.replaceChildren(el('p', { class: 'hint', text: '還沒有。看資料夾時選「以後都允許這個資料夾」就會出現在這裡。' }));
+    return;
+  }
+  box.replaceChildren(...S.fsApprovals.map((a) => el('div', { class: 'row' },
+    el('div', { class: 'row-title', text: a.root }),
+    el('div', { class: 'row-acts' }, smallBtn('撤銷', () => act(async () => {
+      await api('DELETE', '/api/fs-approvals', { root: a.root });
+      await loadFsApprovals();
+    }), 'quiet')))));
+}
 const loadTasks = async () => { S.tasks = (await api('GET', '/api/tasks')).items; renderTasks(); };
 const loadReminders = async () => { S.reminders = (await api('GET', '/api/reminders')).items; renderReminders(); };
 const loadGoals = async () => { S.goals = (await api('GET', '/api/goals')).items; renderGoals(); };
@@ -441,7 +517,7 @@ async function loadInfo() {
 }
 async function loadAll() {
   await loadInfo();
-  await Promise.all([loadApprovals(), loadReminders(), loadTasks(), loadGoals(), loadFeed()]);
+  await Promise.all([loadApprovals(), loadFsApprovals(), loadReminders(), loadTasks(), loadGoals(), loadFeed(), loadConversations()]);
   await loadThread(); // 對話串要用到批准和提醒的狀態，所以放最後
 }
 
@@ -463,6 +539,8 @@ function connectEvents() {
       case 'goals': await loadGoals(); break;
       case 'tasks': await loadTasks(); break;
       case 'approvals': await loadApprovals(); renderThread(); break;
+      case 'fs-approvals': await loadFsApprovals(); break;
+      case 'conversations': await loadConversations(); break;
       case 'reminder_fired':
         await loadReminders(); renderThread();
         toast(`提醒：${ev.text}`);
@@ -603,6 +681,11 @@ async function init() {
     send(text);
   });
   $('load-older').addEventListener('click', () => act(loadOlder));
+  $('conv-select').addEventListener('change', (e) => act(() => switchConversation(Number(e.target.value))));
+  $('conv-new').addEventListener('click', () => act(newConversation));
+  $('conv-clear').addEventListener('click', () => act(clearConversation));
+  $('conv-delete').addEventListener('click', () => act(deleteConversation));
+  $('conv-rename').addEventListener('click', () => act(renameConversation));
   if (window.isSecureContext && navigator.mediaDevices && window.MediaRecorder) {
     $('mic').hidden = false;
     $('mic').addEventListener('click', toggleMic);

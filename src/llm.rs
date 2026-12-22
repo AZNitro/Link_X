@@ -29,6 +29,26 @@ pub struct Reply {
     pub tool_calls: Vec<ToolCall>,
 }
 
+/// 呼叫閘道失敗。`status` 是 HTTP 狀態碼（連不上或串流中斷時沒有），
+/// 呼叫端要分辨錯誤種類時看它，不用去比對訊息文字。
+#[derive(Debug)]
+pub struct LlmError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl From<String> for LlmError {
+    fn from(message: String) -> Self {
+        LlmError { status: None, message }
+    }
+}
+
+impl From<LlmError> for String {
+    fn from(e: LlmError) -> Self {
+        e.message
+    }
+}
+
 pub enum Chunk<'a> {
     /// 模型正在思考（reasoning），還沒開始輸出答案。
     Thinking,
@@ -58,7 +78,7 @@ impl Llm {
         messages: &[Value],
         tools: Option<&Value>,
         mut on: impl FnMut(Chunk) + Send,
-    ) -> Result<Reply, String> {
+    ) -> Result<Reply, LlmError> {
         let _permit = self.sem.acquire().await.map_err(|_| "LLM 佇列已關閉".to_string())?;
 
         let mut body = json!({ "model": opts.model, "messages": messages, "stream": self.stream });
@@ -83,9 +103,9 @@ impl Llm {
                         tokio::time::sleep(Duration::from_secs(attempt * 3)).await;
                         continue;
                     }
-                    return Err(explain(status, &text, opts.model));
+                    return Err(LlmError { status: Some(status.as_u16()), message: explain(status, &text, opts.model) });
                 }
-                Err(e) => return Err(self.connect_error(&e)),
+                Err(e) => return Err(self.connect_error(&e).into()),
             }
         };
 
@@ -114,7 +134,7 @@ impl Llm {
                     let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
                     if let Some(err) = v.get("error") {
                         let msg = err["message"].as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
-                        return Err(format!("閘道在串流中回報錯誤：{msg}"));
+                        return Err(format!("閘道在串流中回報錯誤：{msg}").into());
                     }
                     let choice = &v["choices"][0];
                     let delta = if choice["delta"].is_object() { &choice["delta"] } else { &choice["message"] };
@@ -123,13 +143,15 @@ impl Llm {
             }
         }
 
+        // 閘道沒給 id 時自己編；帶上時間，同一個對話裡前後幾輪才不會撞號。
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         reply.tool_calls = calls
             .into_iter()
             .enumerate()
             .filter(|(_, c)| !c.name.is_empty())
             .map(|(i, mut c)| {
                 if c.id.is_empty() {
-                    c.id = format!("call_{i}");
+                    c.id = format!("call_{stamp}_{i}");
                 }
                 if c.arguments.trim().is_empty() {
                     c.arguments = "{}".into();

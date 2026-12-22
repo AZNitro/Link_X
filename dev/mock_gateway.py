@@ -22,7 +22,12 @@ def decide(body):
         text = text.split("\n\n")[-1]  # 合併過的訊息只看最後一則
     now = datetime.datetime.now()
     if last["role"] == "tool":
-        return {"text": "好了。" + text}
+        # 把這一組工具結果全部唸出來，測試才看得出模型有沒有收到每一個
+        results = []
+        for m in reversed(msgs):
+            if m["role"] != "tool": break
+            results.insert(0, m.get("content") or "")
+        return {"text": "好了。" + "｜".join(results)}
     if "背景替使用者完成" in system:
         time.sleep(1.5)
         return {"text": "# 成果\n\n這是**背景任務**的結果。\n\n- 第一點\n- 第二點\n\n```\ncode block\n```\n"}
@@ -33,6 +38,16 @@ def decide(body):
             due = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d 09:00")
             return {"calls": [tool_call("add_reminder", {"text": "檢查測試目標進度", "due_at": due})]}
         return {"text": "無"}
+    if "讀檔" in text:  # 路徑寫在訊息裡，用空白隔開
+        if "mcp__filesystem__read_multiple_files" not in tools:
+            return {"text": "沒有檔案工具"}
+        return {"calls": [tool_call("mcp__filesystem__read_multiple_files", {"paths": [w for w in text.split() if w.startswith("/")]})]}
+    if "兩件事" in text:  # 一個要批准、一個直接執行
+        return {"calls": [tool_call("save_note", {"title": "混合筆記", "content": "內容"}),
+                          tool_call("add_goal", {"title": "混合目標"})]}
+    if "兩份" in text:  # 兩個都要批准
+        return {"calls": [tool_call("save_note", {"title": "第一份", "content": "內容"}),
+                          tool_call("save_note", {"title": "第二份", "content": "內容"})]}
     if "429" in text and state["429"] < 1:
         state["429"] += 1
         return {"status": 429}

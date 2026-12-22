@@ -5,6 +5,7 @@ mod agent;
 mod api;
 mod db;
 mod llm;
+mod mcp;
 mod sched;
 mod tools;
 mod web;
@@ -30,10 +31,14 @@ pub struct AppState {
     pub cfg: Config,
     pub db: db::Db,
     pub llm: llm::Llm,
+    /// 已連線的 MCP server（沒有設定檔時為空）。
+    pub mcp: Arc<mcp::McpManager>,
     /// 推給所有開著的頁面的即時事件（JSON 字串）。
     pub events: broadcast::Sender<String>,
     /// 對話一次只跑一輪，避免兩個分頁同時送出時歷史交錯。
     pub chat_lock: tokio::sync::Mutex<()>,
+    /// 正在跑的背景任務（編號和中止把手），取消時用來真的停下它。
+    pub running_task: std::sync::Mutex<Option<(i64, tokio::task::AbortHandle)>>,
 }
 
 impl AppState {
@@ -54,19 +59,24 @@ impl AppState {
     }
 
     /// 在對話串裡插入一筆事件（工具結果、提醒到期、任務完成…）。不會送給模型。
-    pub fn thread_event(&self, payload: Value) {
-        let _ = self.db.insert(
-            "INSERT INTO messages(role,content,created_at) VALUES('event',?1,?2)",
-            rusqlite::params![payload.to_string(), db::now()],
-        );
+    /// `conversation_id` 是事件所屬的對話；`None` 是背景事件（提醒、任務），所有對話都看得到。
+    pub fn thread_event(&self, conversation_id: Option<i64>, payload: Value) {
+        if let Err(e) = self.db.insert(
+            "INSERT INTO messages(role,content,conversation_id,created_at) VALUES('event',?1,?2,?3)",
+            rusqlite::params![payload.to_string(), conversation_id, db::now()],
+        ) {
+            eprintln!("寫入對話事件失敗：{e}");
+        }
         self.notify(json!({"type": "thread"}));
     }
 
     pub fn feed_add(&self, kind: &str, title: &str, body: &str, ref_id: Option<i64>) {
-        let _ = self.db.insert(
+        if let Err(e) = self.db.insert(
             "INSERT INTO feed(kind,title,body,ref_id,created_at) VALUES(?1,?2,?3,?4,?5)",
             rusqlite::params![kind, title, body, ref_id, db::now()],
-        );
+        ) {
+            eprintln!("寫入動態失敗：{e}");
+        }
         self.notify(json!({"type": "feed", "kind": kind, "title": title}));
     }
 }
@@ -113,6 +123,10 @@ async fn main() {
         std::process::exit(2);
     });
 
+    let mcp_config = PathBuf::from(env("LINK_X_MCP_CONFIG").unwrap_or_else(|| data_dir.join("mcp.json").to_string_lossy().into_owned()));
+    let mcp_idle_secs = env("LINK_X_MCP_IDLE_SECS").and_then(|v| v.parse().ok()).unwrap_or(60);
+    let mcp = mcp::McpManager::init(mcp::load_config(&mcp_config), mcp_idle_secs).await;
+
     let stream = env("LLM_STREAM").map(|v| v != "0").unwrap_or(true);
     let concurrency = env("LLM_CONCURRENCY").and_then(|v| v.parse().ok()).unwrap_or(2);
     let (events, _) = broadcast::channel(64);
@@ -127,8 +141,10 @@ async fn main() {
         },
         db,
         llm: llm::Llm::new(base.clone(), key, stream, concurrency),
+        mcp,
         events,
         chat_lock: tokio::sync::Mutex::new(()),
+        running_task: std::sync::Mutex::new(None),
     });
 
     tokio::spawn(sched::run(state.clone()));

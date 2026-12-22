@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """端到端測試：需要先啟動 dev/mock_gateway.py 和 link_x（GB10_LLM_KEY=sk-test）。"""
 import json, sys, time, urllib.request, urllib.error, os, glob
+from concurrent.futures import ThreadPoolExecutor
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787"
 DATA = sys.argv[2] if len(sys.argv) > 2 else "/tmp/pd-data"
@@ -21,8 +22,8 @@ def j(method, path, body=None, **kw):
     s, t = req(method, path, body, **kw)
     return s, (json.loads(t) if t.startswith(("{", "[")) else t)
 
-def chat(text):
-    s, t = req("POST", "/api/chat", {"text": text})
+def chat(text, conv=1):
+    s, t = req("POST", "/api/chat", {"text": text, "conversation_id": conv})
     assert s == 200, (s, t)
     return [json.loads(l[5:]) for l in t.splitlines() if l.startswith("data:")]
 
@@ -31,6 +32,22 @@ def check(name, cond, detail=""):
     if not cond: fails.append(name)
 
 def types(evs): return [e["type"] for e in evs]
+
+def thread(conv):
+    return j("GET", f"/api/thread?conversation_id={conv}&limit=300")[1]["items"]
+
+def replies(conv):
+    return [x["content"] for x in thread(conv) if x["role"] == "assistant"]
+
+def wait_reply(conv, count, secs=5):
+    """等到這個對話有 count 則助理回覆，回傳最後一則；等不到回傳 None。"""
+    for _ in range(int(secs / 0.2)):
+        r = replies(conv)
+        if len(r) >= count: return r[-1]
+        time.sleep(0.2)
+    return None
+
+def notes(): return glob.glob(DATA + "/notes/*.md")
 
 # 1 一般對話
 ev = chat("哈囉")
@@ -159,6 +176,81 @@ s, r = j("GET", "/api/state", None, headers={"Host": "evil.example:8787"}); chec
 s, r = j("POST", "/api/approvals/1/approve", None, headers={"Origin": BASE}); check("防護：同源 POST 通過檢查", s in (200, 409), (s, r))
 s, t = req("GET", "/"); check("靜態：首頁可開", s == 200 and "<!doctype html>" in t.lower(), s)
 s, t = req("GET", "/../Cargo.toml"); check("靜態：不能讀其他檔案", s == 404, s)
+
+# 15 批准流程：混合、多筆、連按、對話已往下走、對話已刪
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat("一次做兩件事", conv)
+ap = [e for e in ev if e["type"] == "approval"]; tool = [e for e in ev if e["type"] == "tool"]
+check("混合：一個等批准、另一個照常執行、模型先不回答", len(ap) == 1 and len(tool) == 1 and tool[0]["ok"] and "done" not in types(ev), ev)
+j("POST", f"/api/approvals/{ap[0]['approval_id']}/approve")
+r = wait_reply(conv, 1)
+check("混合：批准後模型接著回答，兩個結果都收到", r and "已存成" in r and "已新增目標" in r, r)
+mine = [x["event"].get("summary", "") for x in thread(conv) if x["role"] == "event"]
+other = [x["event"].get("summary", "") for x in thread(1) if x["role"] == "event"]
+check("事件：只出現在自己的對話", any("混合" in x for x in mine) and not any("混合" in x for x in other), (mine, other))
+
+ev = chat("存兩份", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+check("多筆：兩個請求都送出", len(ap) == 2, ev)
+j("POST", f"/api/approvals/{ap[0]}/approve")
+time.sleep(1)
+check("多筆：只決定一個時模型先等", len(replies(conv)) == 1, replies(conv))
+j("POST", f"/api/approvals/{ap[1]}/reject")
+r = wait_reply(conv, 2)
+check("多筆：全部決定後才接著回答，兩個結果都收到", r and "第一份" in r and "拒絕" in r, r)
+
+before = len(notes())
+ev = chat("把這個存成筆記", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"][0]
+with ThreadPoolExecutor(8) as ex:
+    codes = sorted(ex.map(lambda _: j("POST", f"/api/approvals/{ap}/approve")[0], range(8)))
+check("連按：同時批准 8 次只執行 1 次", codes == [200] + [409] * 7 and len(notes()) == before + 1, (codes, len(notes()) - before))
+check("連按：只接回一個結果、模型照常回答", wait_reply(conv, 3) is not None and len(replies(conv)) == 3, replies(conv))
+
+ev = chat("把這個存成筆記", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"][0]
+chat("哈囉", conv)
+n = len(replies(conv))
+s, r = j("POST", f"/api/approvals/{ap}/approve")
+time.sleep(1)
+check("已往下聊：批准照樣執行，但不把結果插進後面的對話", r["status"] == "approved" and len(replies(conv)) == n, (r, replies(conv)))
+ev = chat("還能繼續聊嗎", conv)
+check("已往下聊：之後對話正常", "done" in types(ev), ev)
+
+before = len(notes())
+ev = chat("把這個存成筆記", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"][0]
+s, r = j("DELETE", f"/api/conversations/{conv}")
+s, r = j("POST", f"/api/approvals/{ap}/approve")
+s2, a = j("GET", "/api/approvals")
+check("刪對話：還沒決定的請求一起消失、不會再執行", s == 409 and not [x for x in a["items"] if x["id"] == ap] and len(notes()) == before, (s, r))
+
+# 16 檔案工具的批准（要在 mcp.json 登記 dev/mock_mcp.py，沒有就略過）
+conv = j("POST", "/api/conversations")[1]["id"]
+a_dir, b_dir = os.path.realpath(DATA + "/mcp_a"), os.path.realpath(DATA + "/mcp_b")
+for d, name, text in ((a_dir, "a.md", "甲檔內容"), (b_dir, "b.md", "乙檔內容")):
+    os.makedirs(d, exist_ok=True)
+    open(f"{d}/{name}", "w", encoding="utf-8").write(text)
+ev = chat(f"讀檔 {a_dir}/a.md", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+if not ap:
+    print("略過 檔案工具（沒有設定 MCP）")
+else:
+    s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
+    check("檔案：第一次要問，選「以後都允許」後記下資料夾", r["status"] == "approved" and r["allowed_roots"] == [a_dir], r)
+    r = wait_reply(conv, 1)
+    check("檔案：批准後模型讀到內容", r and "甲檔內容" in r, r)
+    ev = chat(f"讀檔 {a_dir}/a.md", conv)
+    check("檔案：已允許的資料夾不再問", "approval" not in types(ev) and any(e["type"] == "tool" and e["ok"] for e in ev), ev)
+    ev = chat(f"讀檔 {a_dir}/a.md {b_dir}/b.md", conv)
+    ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+    check("檔案：多個路徑裡有一個沒允許就要問（不能只看第一個）", len(ap) == 1 and "tool" not in types(ev), ev)
+    j("POST", f"/api/approvals/{ap[0]}/reject")
+    r = wait_reply(conv, 3)
+    check("檔案：拒絕後沒有讀到內容", r and "乙檔內容" not in r, r)
+    os.symlink(b_dir, f"{a_dir}/link")
+    ev = chat(f"讀檔 {a_dir}/link/b.md", conv)
+    check("檔案：已允許的資料夾裡指到外面的連結要問", "approval" in types(ev), ev)
 
 print("\n" + ("全部通過" if not fails else f"{len(fails)} 項失敗：" + "、".join(fails)))
 sys.exit(1 if fails else 0)

@@ -33,6 +33,13 @@
   </header>
 
   <main class="chat" id="view-chat" aria-label="對話">
+    <div class="convbar">
+      <select id="conv-select" aria-label="選擇對話"></select>
+      <button id="conv-new" class="btn btn-small" type="button">新對話</button>
+      <button id="conv-rename" class="btn btn-small btn-quiet" type="button" title="改標題">改名</button>
+      <button id="conv-clear" class="btn btn-small btn-quiet" type="button" title="清除這個對話的訊息">清除</button>
+      <button id="conv-delete" class="btn btn-small btn-quiet" type="button" title="刪除這個對話">刪除</button>
+    </div>
     <div class="thread" id="thread" tabindex="0">
       <button id="load-older" class="btn btn-quiet load-older" type="button" hidden>載入更早的訊息</button>
       <div id="thread-items"></div>
@@ -147,6 +154,10 @@
       <option value="light">淺色</option>
       <option value="dark">深色</option>
     </select>
+
+    <h2 class="settings-section">已永久允許讀取的資料夾</h2>
+    <p class="hint">選過「以後都允許」的資料夾，之後看裡面的內容不再跳批准。寫入、移動、刪除檔案每次都會先問。撤銷後，下次看這個資料夾又會問。</p>
+    <div id="fs-approvals-list"></div>
 
     <div class="settings-row">
       <button id="set-notify" class="btn" type="button">開啟提醒通知</button>
