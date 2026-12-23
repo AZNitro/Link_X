@@ -5,19 +5,25 @@ edition = "2024"
 description = "Link_X：接自己 LiteLLM 閘道的個人助理（Rust 後端 + 網頁前端）"
 
 [features]
-# 預設只連 http://（例如 SSH 通道後的 127.0.0.1:4000）。
-# 閘道是 https:// 時用 `cargo build --release --features tls`。
+# 預設就編進 TLS：上網抓網頁（web_fetch）幾乎都是 https://，閘道是 https:// 時也用得到。
+# 完全不需要時可以用 `cargo build --release --no-default-features` 省下編譯時間和檔案大小。
+default = ["tls"]
 tls = ["reqwest/rustls"]
 
 [dependencies]
 async-stream = "0.3.6"
 axum = "0.8.9"
+# 連接 Google 用：PKCE 要 SHA-256 和 base64url。base64 本來就在相依樹裡。
+base64 = "0.23"
 chrono = "0.4.46"
 futures-util = "0.3.34"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream"] }
+# 產生登入用的隨機編號。本來就在相依樹裡（reqwest、rusqlite 都用到），不會多編東西。
+getrandom = "0.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream", "form", "query"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 tokio = { version = "1.55.0", features = ["full"] }
 
 [profile.release]

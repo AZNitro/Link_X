@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""端到端測試：需要先啟動 dev/mock_gateway.py 和 link_x（GB10_LLM_KEY=sk-test）。"""
+"""端到端測試：需要先啟動 dev/mock_gateway.py 和 link_x（GB10_LLM_KEY=sk-test）。
+用法：python3 dev/e2e_test.py [link_x 網址] [資料目錄] [假閘道網址]
+link_x 用 LINK_X_GOOGLE_BASE=<假閘道>/google 啟動才會測連接 Google（絕對不要對真的帳號跑）。
+link_x 用 LINK_X_SEARCH_URL=<假閘道>/searx 啟動才會測上網搜尋。
+link_x 用 LINK_X_FETCH_PRIVATE=1 啟動才會測抓網頁（測試網頁在本機的假閘道上）。
+"""
 import json, sys, time, urllib.request, urllib.error, os, glob
 from concurrent.futures import ThreadPoolExecutor
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787"
 DATA = sys.argv[2] if len(sys.argv) > 2 else "/tmp/pd-data"
+GATEWAY = sys.argv[3] if len(sys.argv) > 3 else "http://127.0.0.1:4000"
 fails = []
 
 def req(method, path, body=None, headers=None, raw=False):
@@ -48,6 +54,23 @@ def wait_reply(conv, count, secs=5):
     return None
 
 def notes(): return glob.glob(DATA + "/notes/*.md")
+
+def pending(): return [x for x in j("GET", "/api/approvals")[1]["items"] if x["status"] == "pending"]
+
+def perms(): return j("GET", "/api/permissions")[1]["items"]
+
+def wait_task(title, want, secs=30):
+    """等到這個標題的任務變成 want 狀態，回傳它；等不到回傳最後看到的。"""
+    t = None
+    for _ in range(int(secs / 0.5)):
+        t = next((x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == title), None)
+        if t and t["status"] == want: break
+        time.sleep(0.5)
+    return t
+
+# 0 預設值
+s, st = j("GET", "/api/state")
+check("預設：模型是 muse，思考量 medium", st["model"] == "muse-glimmer-1.5" and st["reasoning_effort"] == "medium", st)
 
 # 1 一般對話
 ev = chat("哈囉")
@@ -154,14 +177,14 @@ check("API：進度上限 100", [x for x in g["items"] if x["id"] == 1][0]["prog
 s, r = j("PUT", "/api/settings", {"brief_time": "25:99"}); check("設定：壞時間被擋", s == 400, r)
 s, r = j("PUT", "/api/settings", {"model": "breeze2-8b", "reasoning_effort": "low", "brief_time": "07:30"})
 check("設定：儲存成功", s == 200 and r["model"] == "breeze2-8b" and r["brief_time"] == "07:30" and r["reasoning_effort"] == "low", r)
-j("PUT", "/api/settings", {"model": "nemotron-lightning", "reasoning_effort": ""})
+j("PUT", "/api/settings", {"model": "muse-glimmer-1.5", "reasoning_effort": ""})
 s, r = j("POST", "/api/chat", {"text": "  "}); check("API：空訊息被擋", s == 400, r)
 
 # 12b 不支援工具的模型：退回純聊天並通知
 j("PUT", "/api/settings", {"model": "no-tools"})
 ev = chat("不支援工具的模型")
 check("無工具模型：退回純聊天並通知", "notice" in types(ev) and "done" in types(ev), ev)
-j("PUT", "/api/settings", {"model": "nemotron-lightning"})
+j("PUT", "/api/settings", {"model": "muse-glimmer-1.5"})
 s, f = j("GET", "/api/feed")
 tk = [x for x in f["items"] if x["kind"] == "task"]
 check("動態：任務預覽沒有 Markdown 符號", tk and "#" not in tk[0]["body"] and "*" not in tk[0]["body"], tk)
@@ -236,8 +259,11 @@ ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
 if not ap:
     print("略過 檔案工具（沒有設定 MCP）")
 else:
+    info = next(x for x in pending() if x["id"] == ap[0])["info"]
+    check("檔案：批准視窗拿得到可以記住的範圍", info["remember_scopes"] == [a_dir] and "讀取" in info["remember_label"], info)
     s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
-    check("檔案：第一次要問，選「以後都允許」後記下資料夾", r["status"] == "approved" and r["allowed_roots"] == [a_dir], r)
+    check("檔案：第一次要問，選「以後都允許」後記下資料夾", r["status"] == "approved" and r["remembered"] == [a_dir], r)
+    check("檔案：權限表多一條讀取規則", [(p["kind"], p["scope"]) for p in perms()] == [("fs_read", a_dir)], perms())
     r = wait_reply(conv, 1)
     check("檔案：批准後模型讀到內容", r and "甲檔內容" in r, r)
     ev = chat(f"讀檔 {a_dir}/a.md", conv)
@@ -251,6 +277,429 @@ else:
     os.symlink(b_dir, f"{a_dir}/link")
     ev = chat(f"讀檔 {a_dir}/link/b.md", conv)
     check("檔案：已允許的資料夾裡指到外面的連結要問", "approval" in types(ev), ev)
+
+# 17 重複的提醒：到期時同時排好下一次
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat("每天提醒我喝水", conv)
+check("重複提醒：工具執行成功、說明裡有週期", any(e["type"] == "tool" and e["ok"] and "每天" in e["summary"] for e in ev), ev)
+got = None
+for _ in range(30):
+    rs = [x for x in j("GET", "/api/reminders")[1]["items"] if x["text"] == "每日喝水"]
+    if any(x["status"] == "fired" for x in rs) and any(x["status"] == "pending" for x in rs): got = rs; break
+    time.sleep(0.5)
+nxt = [x for x in (got or []) if x["status"] == "pending"]
+check("重複提醒：到期後多一筆明天的", len(nxt) == 1 and nxt[0]["repeat"] == "daily" and 86000 < nxt[0]["due_at"] - time.time() < 86500, got)
+s, r = j("POST", "/api/reminders", {"text": "亂填週期", "due_at": int(time.time()) + 3600, "repeat": "hourly"}); check("重複提醒：不認得的週期被擋", s == 400, r)
+s, r = j("POST", "/api/reminders", {"text": "每週開會", "due_at": int(time.time()) + 3600, "repeat": "weekly"}); check("重複提醒：表單可以設週期", s == 200, r)
+
+# 18 排在之後、會重複的任務
+ev = chat("開一個排程任務", conv)
+check("排程任務：工具執行成功", any(e["type"] == "tool" and e["ok"] and "每週" in e["summary"] for e in ev), ev)
+time.sleep(6)
+t = [x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == "每週整理"]
+check("排程任務：時間還沒到不會開始", len(t) == 1 and t[0]["status"] == "queued" and t[0]["run_at"] > time.time() and t[0]["repeat"] == "weekly", t)
+s, r = j("POST", "/api/tasks", {"title": "每日報告", "instructions": "寫今天的報告", "run_at": time.strftime("%Y-%m-%dT%H:%M"), "repeat": "daily"})
+t = []
+for _ in range(40):
+    t = [x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == "每日報告"]
+    if any(x["status"] == "done" for x in t): break
+    time.sleep(0.5)
+nxt = [x for x in t if x["status"] == "queued"]
+check("排程任務：跑完一次後排好明天的", any(x["status"] == "done" for x in t) and len(nxt) == 1 and 86000 < nxt[0]["run_at"] - time.time() < 86500, t)
+s, r = j("POST", "/api/tasks", {"title": "x", "instructions": "y", "repeat": "hourly"}); check("排程任務：不認得的週期被擋", s == 400, r)
+for x in j("GET", "/api/tasks")[1]["items"]:
+    if x["status"] == "queued": j("POST", f"/api/tasks/{x['id']}/cancel")
+
+# 19 記憶：在一個對話記住的事，別的對話也看得到
+ev = chat("請記住我的運動習慣", conv)
+check("記憶：工具執行成功", any(e["type"] == "tool" and e["ok"] and "記住" in e["summary"] for e in ev), ev)
+mem = j("GET", "/api/memories")[1]["items"]
+check("記憶：已存入", len(mem) == 1 and "七點" in mem[0]["text"], mem)
+other = j("POST", "/api/conversations")[1]["id"]
+chat("你記得什麼", other)
+check("記憶：新的對話也看得到", replies(other)[-1] == "記憶=有", replies(other))
+j("DELETE", f"/api/memories/{mem[0]['id']}")
+chat("你記得什麼", other)
+check("記憶：刪掉後就看不到", replies(other)[-1] == "記憶=無", replies(other))
+s, r = j("POST", "/api/memories", {"text": "長" * 301}); check("記憶：太長被擋", s == 400, r)
+
+# 20 長對話：較早的內容變成摘要，不是直接丟掉
+conv = j("POST", "/api/conversations")[1]["id"]
+chat("a" * 16000, conv); chat("b" * 16000, conv)
+time.sleep(1.5)
+chat("看得到摘要嗎", conv)
+check("長對話：模型拿到摘要，較早的原文不再送出", replies(conv)[-1] == "摘要=有，訊息數=4", replies(conv)[-1])
+check("長對話：畫面上的紀錄都還在", len([x for x in thread(conv) if x["role"] == "user"]) == 3, len(thread(conv)))
+j("POST", f"/api/conversations/{conv}/clear")
+chat("看得到摘要嗎", conv)
+check("長對話：清除對話後摘要也清掉", replies(conv)[-1].startswith("摘要=無"), replies(conv)[-1])
+
+# 21 每日摘要：第二份會帶著上一份，講過的不再重複
+s, r = j("POST", "/api/brief")
+top = [x for x in j("GET", "/api/feed")[1]["items"] if x["kind"] == "brief"][0]
+check("摘要：第二份看得到上一份，沒有新的事就只說一句", s == 200 and top["body"] == "跟上次一樣，沒有新的事", top)
+
+# 22 從介面管理 MCP server
+mock = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mock_mcp.py")
+before = {x["name"] for x in j("GET", "/api/mcp")[1]["items"]}
+check("MCP：從本機連線可以編輯", j("GET", "/api/mcp")[1]["editable"] is True)
+s, r = j("POST", "/api/mcp", {"name": "bad name", "command": "python3", "args": [mock]}); check("MCP：奇怪的名稱被擋", s == 400, r)
+s, r = j("POST", "/api/mcp", {"name": "broken", "command": "/nx/no-such-program", "args": []})
+check("MCP：連不上的不會存進去", s == 400 and "broken" not in open(DATA + "/mcp.json").read() if os.path.exists(DATA + "/mcp.json") else s == 400, r)
+s, r = j("POST", "/api/mcp", {"name": "extra", "command": "python3", "args": [mock]})
+check("MCP：新增成功並列出工具數", s == 200 and r["tools"] == 1, r)
+saved = json.load(open(DATA + "/mcp.json"))["mcpServers"]
+check("MCP：寫進設定檔，原有的還在", "extra" in saved and before <= set(saved), list(saved))
+s, r = j("POST", "/api/mcp/extra/test"); check("MCP：測試連線", s == 200 and r["tools"] == 1, r)
+s, r = j("DELETE", "/api/mcp/extra")
+names = {x["name"] for x in j("GET", "/api/mcp")[1]["items"]}
+check("MCP：移除後清單和設定檔都沒有了", s == 200 and names == before and "extra" not in json.load(open(DATA + "/mcp.json"))["mcpServers"], names)
+
+# 23 權限表：加、列、撤銷
+for body, why in (({"kind": "fs_read", "scope": "相對/路徑"}, "相對路徑"), ({"kind": "web", "scope": "a b"}, "不像主機名稱"),
+                  ({"kind": "tool", "scope": "add_reminder"}, "不是可以免問的工具"), ({"kind": "nope", "scope": "x"}, "沒有這種")):
+    s, r = j("POST", "/api/permissions", body); check(f"權限：{why}被擋", s == 400, (s, r))
+n = len(perms())
+s, r = j("POST", "/api/permissions", {"kind": "fs_write", "scope": DATA + "/x/../w/"})
+s2, r2 = j("POST", "/api/permissions", {"kind": "fs_write", "scope": DATA + "/w"})
+mine = [p for p in perms() if p["kind"] == "fs_write"]
+check("權限：手動加的路徑會整理過，重複的不會多一條", s == 200 and s2 == 200 and len(perms()) == n + 1 and mine[0]["scope"] == os.path.normpath(DATA + "/w"), perms())
+s, r = j("DELETE", f"/api/permissions/{mine[0]['id']}"); s2, r2 = j("DELETE", f"/api/permissions/{mine[0]['id']}")
+check("權限：可以撤銷，撤銷過的再撤一次是 404", s == 200 and s2 == 404 and len(perms()) == n, (s, s2))
+
+# 24 存筆記：選了「以後都允許」就不再問，撤銷後又會問
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat("把這個存成筆記", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"][0]
+info = next(x for x in pending() if x["id"] == ap)["info"]
+check("存筆記：批准視窗有「以後都允許」", info["remember_scopes"] == ["save_note"] and info["remember_label"], info)
+s, r = j("POST", f"/api/approvals/{ap}/approve_always")
+check("存筆記：記下來了", r["status"] == "approved" and r["remembered"] == ["save_note"], r)
+wait_reply(conv, 1)
+ev = chat("把這個存成筆記", conv)
+check("存筆記：之後不再問，直接做", "approval" not in types(ev) and any(e["type"] == "tool" and e["ok"] for e in ev), ev)
+j("DELETE", f"/api/permissions/{next(p['id'] for p in perms() if p['scope'] == 'save_note')}")
+ev = chat("把這個存成筆記", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+check("存筆記：撤銷後又會問", len(ap) == 1, ev)
+j("POST", f"/api/approvals/{ap[0]}/reject"); wait_reply(conv, 3)
+
+# 25 上網抓網頁：以網站為單位允許
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat(f"抓網頁 {GATEWAY}/page", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+check("抓網頁：第一次連這個網站要問", len(ap) == 1 and "tool" not in types(ev), ev)
+info = next(x for x in pending() if x["id"] == ap[0])["info"]
+check("抓網頁：可以記住的是網站，不是整個網路", info["remember_scopes"] == ["127.0.0.1"] and "網站" in info["remember_label"], info)
+s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
+if "內部網路" in r["result"]:
+    check("抓網頁：預設不抓本機和內部網路的位址", r["status"] == "failed" and r["remembered"] == [], r)
+    print("略過 抓網頁的內容（要用 LINK_X_FETCH_PRIVATE=1 啟動）")
+    wait_reply(conv, 1)
+else:
+    check("抓網頁：批准後抓到內容", r["status"] == "approved" and r["remembered"] == ["127.0.0.1"], r)
+    r = wait_reply(conv, 1)
+    check("抓網頁：模型拿到的是文字，沒有腳本和標籤", r and "網頁測試內容" in r and "第二段 & 符號" in r and "腳本內容" not in r and "<h1>" not in r, r)
+    ev = chat(f"抓網頁 {GATEWAY}/redir-out", conv)
+    tool = [e for e in ev if e["type"] == "tool"]
+    check("抓網頁：允許過的網站不再問", "approval" not in types(ev) and len(tool) == 1 and tool[0]["ok"], ev)
+    check("抓網頁：轉到別的網站不會自己跟過去", "轉到別的網站：http://example.org/elsewhere" in replies(conv)[-1], replies(conv)[-1])
+ev = chat("抓網頁 file:///etc/passwd", conv)
+check("抓網頁：不是 http 的網址直接失敗，不會跳出來問", "approval" not in types(ev) and "失敗：url 要是 http" in replies(conv)[-1], ev)
+
+# 26 全文搜尋和讀 PDF：以資料夾為單位允許
+docs = os.path.realpath(DATA + "/docs")
+os.makedirs(docs + "/.git", exist_ok=True)
+open(docs + "/計畫.txt", "w", encoding="utf-8").write("第一行\n獨角獸計畫的預算是三百萬\n")
+open(docs + "/.git/config", "w", encoding="utf-8").write("獨角獸 不該被找到\n")
+def tiny_pdf(text):
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            None, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    stream = f"BT /F1 18 Tf 20 100 Td ({text}) Tj ET".encode()
+    objs[3] = b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream"
+    out, offs = bytearray(b"%PDF-1.4\n"), []
+    for i, o in enumerate(objs):
+        offs.append(len(out)); out += b"%d 0 obj\n" % (i + 1) + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offs)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+open(docs + "/report.pdf", "wb").write(tiny_pdf("LinkX PDF test"))
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat(f"全文搜尋 {docs} 獨角獸", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+check("全文搜尋：沒允許過的資料夾要問", len(ap) == 1 and "tool" not in types(ev), ev)
+s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
+check("全文搜尋：找到那一行，隱藏資料夾裡的不算", r["remembered"] == [docs] and "計畫.txt:2" in r["result"] and "三百萬" in r["result"] and ".git" not in r["result"], r)
+wait_reply(conv, 1)
+ev = chat(f"讀PDF {docs}/report.pdf", conv)
+tool = [e for e in ev if e["type"] == "tool"]
+check("讀 PDF：同一個資料夾允許過，不再問", "approval" not in types(ev) and len(tool) == 1, ev)
+if tool and not tool[0]["ok"] and "pdftotext" in (tool[0]["detail"] or ""):
+    print("略過 讀 PDF 的內容（這台機器沒有 pdftotext）")
+else:
+    check("讀 PDF：轉出文字", "LinkX PDF test" in replies(conv)[-1], replies(conv)[-1])
+ev = chat(f"讀PDF {docs}/計畫.txt", conv)
+tool = [e for e in ev if e["type"] == "tool"]
+check("讀 PDF：不是 PDF 的檔案直接失敗", len(tool) == 1 and not tool[0]["ok"], ev)
+ev = chat(f"全文搜尋 {os.path.dirname(docs)} 獨角獸", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+check("全文搜尋：允許子資料夾不等於允許上一層", len(ap) == 1, ev)
+j("POST", f"/api/approvals/{ap[0]}/reject"); wait_reply(conv, 4)
+
+# 27 背景任務用工具
+j("POST", "/api/tasks", {"title": "找資料", "instructions": f"工具搜尋 {docs} 獨角獸"})
+t = wait_task("找資料", "done")
+check("任務用工具：允許過的資料夾直接搜尋，成果附上做過的事", t and t["status"] == "done" and "計畫.txt:2" in t["result"] and "過程：" in t["result"] and "✓ 在 " in t["result"], t)
+
+j("POST", "/api/tasks", {"title": "存成果", "instructions": "工具存檔"})
+before, ap = len(notes()), []
+for _ in range(60):
+    ap = [x for x in pending() if x["origin"] == "task"]
+    if ap: break
+    time.sleep(0.5)
+t = wait_task("存成果", "running", 1)
+check("任務用工具：要批准的動作會停下來等，視窗看得到是哪個任務", len(ap) == 1 and ap[0]["task_title"] == "存成果" and ap[0]["tool"] == "save_note" and t["status"] == "running" and len(notes()) == before, (ap, t))
+j("POST", f"/api/approvals/{ap[0]['id']}/approve")
+t = wait_task("存成果", "done")
+check("任務用工具：批准後接著做完", t["status"] == "done" and "已存成" in t["result"] and len(notes()) == before + 1, t)
+
+j("POST", "/api/tasks", {"title": "會被取消", "instructions": "工具存檔"})
+before, ap = len(notes()), []
+for _ in range(60):
+    ap = [x for x in pending() if x["origin"] == "task"]
+    if ap: break
+    time.sleep(0.5)
+t = wait_task("會被取消", "running", 1)
+j("POST", f"/api/tasks/{t['id']}/cancel")
+s, r = j("POST", f"/api/approvals/{ap[0]['id']}/approve")
+check("任務用工具：取消任務後，它在等的請求不能再批准", s == 409 and not [x for x in pending() if x["origin"] == "task"] and len(notes()) == before, (s, r))
+
+j("POST", "/api/tasks", {"title": "亂叫工具", "instructions": "工具亂叫"})
+t = wait_task("亂叫工具", "done")
+check("任務用工具：沒提供給任務的工具不會被執行", t["status"] == "done" and "背景任務不能用這個工具" in t["result"]
+      and not [x for x in j("GET", "/api/reminders")[1]["items"] if x["text"] == "不該出現"], t)
+
+# 28 等批准的任務不擋住後面的任務
+j("POST", "/api/tasks", {"title": "等批准的", "instructions": "工具存檔"})
+for _ in range(60):
+    ap = [x for x in pending() if x["origin"] == "task"]
+    if ap: break
+    time.sleep(0.5)
+j("POST", "/api/tasks", {"title": "排在後面的", "instructions": "寫一段"})
+t = wait_task("排在後面的", "done")
+check("任務：前一個在等批准時，後面的照樣做完", t["status"] == "done" and wait_task("等批准的", "running", 1)["status"] == "running", t)
+j("POST", f"/api/approvals/{ap[0]['id']}/approve")
+check("任務：晚一點才批准，等的那個也接著做完", wait_task("等批准的", "done")["status"] == "done")
+
+# 29 工具次數用完：交出目前的結果，不是整個算失敗
+j("POST", "/api/tasks", {"title": "停不下來", "instructions": "一直查"})
+t = wait_task("停不下來", "done")
+check("次數用完：任務交出目前的結果並註明，過程也留著", t["status"] == "done" and t["result"].startswith("（工具次數用完了") and "手上的資料整理好了" in t["result"] and t["result"].count("- ✓") == 12, t)
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat("一直查", conv)
+check("次數用完：對話也會收尾，不是只有錯誤", types(ev)[-1] == "done" and replies(conv)[-1].startswith("（工具次數用完了"), ev)
+check("次數用完：同樣的呼叫重複時模型收到提醒", "提醒=有" in replies(conv)[-1], replies(conv)[-1])
+check("次數用完：之後對話正常", "done" in types(chat("哈囉", conv)))
+
+# 30 搜尋以前的對話
+old = j("POST", "/api/conversations")[1]["id"]
+chat("跟牙醫約診在下週三，帶健保卡", old)
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat("找舊對話 牙醫 約診", conv)
+check("舊對話：別的對話說過的事找得到，不用批准", "approval" not in types(ev) and "帶健保卡" in replies(conv)[-1] and "跟牙醫約診" in replies(conv)[-1], replies(conv))
+j("DELETE", f"/api/conversations/{old}")
+chat("找舊對話 健保卡", conv)
+check("舊對話：刪掉的對話就找不到了，也不會找到正在問的這句", "沒有提到「健保卡」" in replies(conv)[-1], replies(conv)[-1])
+
+# 31 定期任務看得到上一次的成果
+def run_daily():
+    return j("POST", "/api/tasks", {"title": "每日比較", "instructions": "回報上次", "run_at": time.strftime("%Y-%m-%dT%H:%M"), "repeat": "daily"})
+def daily(): return [x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == "每日比較"]
+def wait_daily(n):
+    for _ in range(60):
+        done = [x for x in daily() if x["status"] == "done"]
+        if len(done) >= n: return done
+        time.sleep(0.5)
+    return daily()
+run_daily(); a = wait_daily(1)
+check("定期任務：第一次沒有上次", a[0]["result"] == "上次=無", a)
+run_daily(); a = wait_daily(2)
+check("定期任務：第二次看得到上次的成果", a[0]["result"] == "上次=有", a)
+j("POST", "/api/tasks", {"title": "每日比較", "instructions": "回報上次"}); a = wait_daily(3)
+check("定期任務：不重複的任務不附上次", a[0]["result"] == "上次=無", a)
+for x in daily():
+    if x["status"] == "queued": j("POST", f"/api/tasks/{x['id']}/cancel")
+
+# 32 記憶可以直接改
+j("POST", "/api/memories", {"text": "舊的習慣"})
+m = j("GET", "/api/memories")[1]["items"][-1]
+s, r = j("PATCH", f"/api/memories/{m['id']}", {"text": "新的習慣"})
+check("記憶：可以直接改，不會多一則", s == 200 and [x["text"] for x in j("GET", "/api/memories")[1]["items"] if x["id"] >= m["id"]] == ["新的習慣"], r)
+s, r = j("PATCH", "/api/memories/99999", {"text": "x"}); check("記憶：改不存在的會說找不到", s == 400 and "找不到" in r["error"], r)
+j("DELETE", f"/api/memories/{m['id']}")
+
+# 33 長期交代與巡視
+def patrol(): return j("GET", "/api/patrol")[1]
+def patrol_feed(): return [x for x in j("GET", "/api/feed")[1]["items"] if x["kind"] == "patrol"]
+def run_patrol(wait_approval=False):
+    s, r = j("POST", "/api/patrol")
+    assert s == 200, r
+    for _ in range(60):
+        if wait_approval and [x for x in pending() if x["origin"] == "task"]: return
+        if not patrol()["running"]: return
+        time.sleep(0.5)
+j("PUT", "/api/settings", {"patrol_hours": 0})
+s, r = j("POST", "/api/patrol"); check("巡視：沒有長期交代就不巡", s == 400 and "還沒有長期交代" in r["error"], r)
+s, r = j("PUT", "/api/settings", {"patrol_hours": 3}); check("巡視：亂填間隔被擋", s == 400, r)
+conv = j("POST", "/api/conversations")[1]["id"]
+ev = chat(f"幫我留意 {GATEWAY}/news", conv)
+p = patrol()
+check("長期交代：在對話裡說就會記下，關掉巡視時會提醒", len(p["items"]) == 1 and "approval" not in types(ev) and "現在是關的" in replies(conv)[-1], (p, replies(conv)))
+time.sleep(6)
+check("巡視：設成不要自動看就不會自己跑", patrol()["last_at"] is None, patrol())
+rule = p["items"][0]
+s, r = j("PATCH", f"/api/rules/{rule['id']}", {"text": f"公告有變就說 {GATEWAY}/news"}); check("長期交代：可以改", s == 200 and patrol()["items"][0]["text"].startswith("公告有變"), r)
+for x in perms():
+    if x["kind"] == "web": j("DELETE", f"/api/permissions/{x['id']}")
+run_patrol(wait_approval=True)
+ap = [x for x in pending() if x["origin"] == "task"]
+check("巡視：沒允許過的網站一樣先問", len(ap) == 1 and ap[0]["task_title"] == "巡視", ap)
+s, r = j("POST", "/api/patrol"); check("巡視：正在看的時候不會再排一次", s == 400 and "已經在巡視" in r["error"], r)
+j("POST", f"/api/approvals/{ap[0]['id']}/approve_always")
+for _ in range(60):
+    if not patrol()["running"]: break
+    time.sleep(0.5)
+f = patrol_feed()
+if "內部網路" in (f[0]["body"] if f else ""):
+    print("略過 巡視比對網頁（要用 LINK_X_FETCH_PRIVATE=1 啟動）")
+else:
+    check("巡視：有事就寫進動態", len(f) == 1 and "第一次看這個網頁" in f[0]["body"] and f[0]["title"] == "巡視：公告有新的內容", f)
+    check("巡視：做完不留在任務清單", not [x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == "巡視"])
+    run_patrol()
+    check("巡視：網頁沒變就不出聲，只記下看過了", len(patrol_feed()) == 1 and patrol()["note"] == "沒事", (patrol_feed(), patrol()))
+    urllib.request.urlopen(GATEWAY + "/set-news?" + urllib.request.quote("第二版公告"))
+    run_patrol()
+    f = patrol_feed()
+    check("巡視：網頁變了會指出哪一行不同", len(f) == 2 and "多了這些行" in f[0]["body"] and "第二版公告" in f[0]["body"] and "少了這些行" in f[0]["body"], f)
+    if 8 <= time.localtime().tm_hour < 22:  # 半夜不會自動巡
+        n = patrol()["last_at"]
+        import sqlite3
+        db = sqlite3.connect(DATA + "/link_x.db", timeout=10); db.execute("UPDATE kv SET value='0' WHERE key='patrol_at'"); db.commit(); db.close()
+        j("PUT", "/api/settings", {"patrol_hours": 1})
+        for _ in range(30):
+            if (patrol()["last_at"] or 0) > 0 and not patrol()["running"]: break
+            time.sleep(0.5)
+        check("巡視：時間到會自己跑", patrol()["last_at"] >= n and patrol()["note"] == "沒事", patrol())
+s, r = j("DELETE", f"/api/rules/{rule['id']}"); check("長期交代：可以刪", s == 200 and patrol()["items"] == [], r)
+
+# 34 做法庫
+chat("用做法", conv)
+check("做法庫：空的時候模型看不到", replies(conv)[-1] == "沒有做法", replies(conv)[-1])
+ev = chat("存做法", conv)
+ap = [x for x in pending() if x["tool"] == "save_skill"]
+check("做法庫：助理要存，先給你看內容，而且不能設成不用問", len(ap) == 1 and "分三段" in ap[0]["args"] and ap[0]["info"]["remember_label"] is None, ap)
+n = len(replies(conv)); j("POST", f"/api/approvals/{ap[0]['id']}/approve"); wait_reply(conv, n + 1)
+chat("用做法", conv)
+check("做法庫：批准後模型讀得到步驟", "分三段" in replies(conv)[-1], replies(conv)[-1])
+s, r = j("POST", "/api/skills", {"name": "寫週報", "when": "要寫每週報告的時候", "steps": "改過的步驟"})
+sk = j("GET", "/api/skills")[1]["items"]
+check("做法庫：同名的是修改，不會多一個", s == 200 and len(sk) == 1 and sk[0]["steps"] == "改過的步驟", sk)
+s, r = j("POST", "/api/skills", {"name": "x", "when": "", "steps": "y"}); check("做法庫：沒寫什麼時候用被擋", s == 400, r)
+j("DELETE", f"/api/skills/{sk[0]['id']}")
+check("做法庫：可以刪", j("GET", "/api/skills")[1]["items"] == [])
+
+# 35 上網搜尋
+ev = chat("上網找 天氣", conv)
+if replies(conv)[-1] == "沒有搜尋工具":
+    print("略過 上網搜尋（要用 LINK_X_SEARCH_URL 啟動）")
+else:
+    ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+    check("搜尋：第一次先問", len(ap) == 1, ev)
+    n = len(replies(conv)); j("POST", f"/api/approvals/{ap[0]}/approve_always"); wait_reply(conv, n + 1)
+    check("搜尋：批准後拿到標題和網址", "關於天氣" in replies(conv)[-1] and "https://example.com/a" in replies(conv)[-1], replies(conv)[-1])
+    ev = chat("上網找 沒結果", conv)
+    check("搜尋：允許過就不再問，沒結果會說", "approval" not in types(ev) and "沒有找到" in replies(conv)[-1], replies(conv)[-1])
+
+# 36 連接 Google（假的）
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a): return None
+def location(url):
+    """打開網址，回傳它要轉去哪裡（不跟過去）。"""
+    try: urllib.request.build_opener(NoRedirect).open(url, timeout=30)
+    except urllib.error.HTTPError as e: return e.headers.get("Location")
+def gstats(): return json.load(urllib.request.urlopen(GATEWAY + "/google/stats"))
+def client_file(cid="cid"): json.dump({"installed": {"client_id": cid, "client_secret": "secret-test"}}, open(DATA + "/google_client.json", "w"))
+def connect(services=("calendar", "gmail")): return j("POST", "/api/google/connect", {"services": list(services)})
+def google(): return j("GET", "/api/google")[1]
+token_file = DATA + "/google_token.json"
+
+s, r = connect()
+check("Google：沒放憑證檔時說明要放哪裡", s == 400 and "google_client.json" in r["error"] and google()["ready"] is False, r)
+client_file()
+s, r = connect()
+if not r.get("url", "").startswith(GATEWAY + "/google/"):
+    print("略過 連接 Google（要用 LINK_X_GOOGLE_BASE 啟動）")
+else:
+    conv = j("POST", "/api/conversations")[1]["id"]
+    chat("看行程", conv)
+    check("Google：沒連接時，模型拿不到行事曆工具", replies(conv)[-1] == "沒有行事曆工具", replies(conv))
+    s, bad_host = j("POST", "/api/google/connect", {"services": []}); check("Google：一個服務都沒選被擋", s == 400, bad_host)
+    # 別人偽造的回呼不能用，也不能打斷正在進行的登入
+    url = connect()[1]["url"]
+    location(BASE + "/api/google/callback?code=x&state=forged")
+    check("Google：偽造的回呼被擋", google()["connected"] is False and "不是從這裡發起" in google()["error"], google())
+    back = location(url)
+    check("Google：轉回的是本機位址", back.startswith(BASE + "/api/google/callback?"), back)
+    check("Google：登入完回到介面，網址裡沒有代碼", location(back) == "/?google")
+    g = google()
+    check("Google：連接成功，看得到帳號和服務", g["connected"] and g["account"] == "me@example.com" and g["services"] == ["calendar", "gmail"] and not g["error"], g)
+    location(back)
+    check("Google：同一個回呼不能用第二次，也不影響已連接的", google()["connected"] and gstats()["refresh_tokens"] == 1, google())
+    check("Google：憑證檔只有自己能讀", os.stat(token_file).st_mode & 0o777 == 0o600, oct(os.stat(token_file).st_mode))
+    check("Google：API 不外露憑證", "secret" not in json.dumps(g), g)
+    check("Google：權限頁多了兩條可以撤銷的", sorted(p["scope"] for p in perms() if p["kind"] == "google") == ["calendar", "gmail"], perms())
+
+    ev = chat("看行程", conv)
+    r = replies(conv)[-1]
+    check("行事曆：連接後直接能查，不再問", "approval" not in types(ev) and "牙醫約診" in r and "中山路診所" in r, r)
+    check("行事曆：跨日曆照時間排", 0 < r.find("接小孩") < r.find("牙醫約診"), r)
+    check("行事曆：讀不到的日曆會講出來，沒顯示的不看", "「壞的」讀不到" in r and "藏起來的" not in r, r)
+    check("行事曆：短期憑證到期會自己換新的，而且只換一次", gstats()["refreshes"] == 1, gstats())
+    chat("看行程 接小孩", conv)
+    check("行事曆：可以用關鍵字找", "牙醫約診" not in replies(conv)[-1], replies(conv)[-1])
+
+    j("DELETE", f"/api/permissions/{next(p['id'] for p in perms() if p['scope'] == 'calendar')}")
+    ev = chat("看行程", conv)
+    ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
+    check("行事曆：在權限頁撤銷後又會先問", len(ap) == 1, ev)
+    j("POST", f"/api/approvals/{ap[0]}/approve_always"); wait_reply(conv, 4)
+    check("行事曆：選「以後都允許」又記回來", "calendar" in [p["scope"] for p in perms()], perms())
+
+    # 助理的工具讀不到憑證，就算整個資料夾都允許了
+    j("POST", "/api/permissions", {"kind": "fs_read", "scope": DATA})
+    ev = chat(f"讀檔 {os.path.realpath(token_file)}", conv)
+    check("憑證：檔案工具讀不到，連問都不問", "approval" not in types(ev) and "refresh-secret" not in replies(conv)[-1] and ("自己的資料或憑證" in replies(conv)[-1] or replies(conv)[-1] == "沒有檔案工具"), replies(conv)[-1])
+    chat(f"全文搜尋 {os.path.realpath(DATA)} refresh_token", conv)
+    check("憑證：全文搜尋也找不到", "沒有找到" in replies(conv)[-1], replies(conv)[-1])
+
+    urllib.request.urlopen(GATEWAY + "/google/revoke-all")
+    s, r = j("DELETE", "/api/google")
+    check("Google：中斷連接會刪掉憑證和權限，Google 沒撤銷成功也會說", s == 200 and r["revoked"] is False and not os.path.exists(token_file) and not [p for p in perms() if p["kind"] == "google"], (r, perms()))
+    location(location(connect(["calendar"])[1]["url"]))
+    check("Google：只勾行事曆就只有行事曆", google()["services"] == ["calendar"] and [p["scope"] for p in perms() if p["kind"] == "google"] == ["calendar"], google())
+    s, r = j("DELETE", "/api/google")
+    check("Google：中斷時也在 Google 那邊撤銷", r["revoked"] is True and gstats()["refresh_tokens"] == 0, r)
+
+    # 使用者在 Google 那邊撤銷了：下次用到時清掉，說清楚要重新連接
+    location(location(connect()[1]["url"]))
+    urllib.request.urlopen(GATEWAY + "/google/revoke-all")
+    chat("看行程", conv)
+    check("Google：授權失效時請使用者重新連接", "重新連接" in replies(conv)[-1] and google()["connected"] is False and "失效" in google()["error"], (replies(conv)[-1], google()))
+    client_file("deny")
+    location(location(connect()[1]["url"]))
+    check("Google：在同意頁按取消", google()["connected"] is False and "取消" in google()["error"], google())
 
 print("\n" + ("全部通過" if not fails else f"{len(fails)} 項失敗：" + "、".join(fails)))
 sys.exit(1 if fails else 0)
