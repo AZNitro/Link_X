@@ -93,6 +93,28 @@
         <div id="approvals-list"></div>
       </div>
       <div class="panel-head">
+        <h2>長期交代</h2>
+        <button id="patrol-now" class="btn btn-quiet" type="button">現在看一次</button>
+      </div>
+      <p class="hint">助理會定時照這些看一遍，有值得說的才寫進動態，沒事不吵你。要看網頁就附上網址，它會跟上次比對有沒有變。</p>
+      <div id="rules-list"></div>
+      <form id="rule-form" class="add-line">
+        <input id="rule-text" maxlength="300" required placeholder="例如：目標一週沒更新就提醒我" aria-label="要長期留意的事">
+        <button class="btn btn-primary" type="submit">加入</button>
+      </form>
+      <p class="form-error" id="rule-error" role="alert"></p>
+      <label for="patrol-hours">多久看一次（早上 8 點到晚上 10 點）</label>
+      <select id="patrol-hours">
+        <option value="0">不要自動看</option>
+        <option value="1">每小時</option>
+        <option value="2">每 2 小時</option>
+        <option value="4">每 4 小時</option>
+        <option value="8">每 8 小時</option>
+        <option value="24">每天</option>
+      </select>
+      <p class="hint" id="patrol-note"></p>
+
+      <div class="panel-head">
         <h2>背景任務</h2>
         <button id="task-new-toggle" class="btn btn-quiet" type="button" aria-expanded="false" aria-controls="task-form">新增任務</button>
       </div>
@@ -196,6 +218,11 @@
       <option value="dark">深色</option>
     </select>
 
+    <h2 class="settings-section">連接 Google</h2>
+    <p class="hint">登入一次，助理就能看你的行事曆。只有讀取：不能寄信、改行程或刪除東西。查到的內容會送給你選的模型；選 claude-* 這類雲端模型時，內容會離開你的機器。要不要每次都問你，在「權限」頁決定。</p>
+    <div id="google-box"></div>
+    <p class="form-error" id="google-error" role="alert"></p>
+
     <h2 class="settings-section">助理記住的事</h2>
     <p class="hint">每個對話和背景任務都會讓助理看到這些。你在對話裡說「記住…」它會自己加，也可以在這裡加或刪。</p>
     <div id="memories-list"></div>
@@ -204,6 +231,23 @@
       <button class="btn btn-primary" type="submit">記住</button>
     </form>
     <p class="form-error" id="memory-error" role="alert"></p>
+
+    <h2 class="settings-section">做法庫</h2>
+    <p class="hint">教助理一套步驟，以後遇到同樣的情況它就照著做。你在對話裡說「以後都這樣做」它也會提議存起來，你看過內容批准才會存。</p>
+    <div id="skills-list"></div>
+    <details id="skill-details">
+      <summary>新增或修改做法</summary>
+      <form id="skill-form" class="stack-form">
+        <label for="skill-name">名稱（跟現有的一樣就是修改）</label>
+        <input id="skill-name" maxlength="40" required placeholder="例如：寫週報">
+        <label for="skill-when">什麼時候用</label>
+        <input id="skill-when" maxlength="200" required placeholder="例如：我要寫每週報告的時候">
+        <label for="skill-steps">步驟</label>
+        <textarea id="skill-steps" rows="6" maxlength="8000" required placeholder="1. 先找這週的筆記&#10;2. 分成完成、進行中、卡住三段&#10;3. 每段最多三點"></textarea>
+        <button class="btn btn-primary" type="submit">存起來</button>
+        <p class="form-error" role="alert"></p>
+      </form>
+    </details>
 
     <h2 class="settings-section">MCP 工具伺服器</h2>
     <p class="hint">外掛的工具來源。新增時會先啟動一次確認連得上；它提供的工具使用前會先問你，除非你在批准時選了「以後都允許」。</p>
@@ -231,7 +275,7 @@
 <!-- 批准視窗：助理要做需要你同意的事，都在這裡決定 -->
 <dialog id="approval" class="dialog" aria-labelledby="approval-head">
   <div class="dialog-head">
-    <h2 id="approval-head">等你決定<span class="count" id="approval-more" hidden></span></h2>
+    <h2 id="approval-head"><span id="approval-title-text">等你決定</span><span class="count" id="approval-more" hidden></span></h2>
     <button id="approval-later" class="btn btn-quiet" type="button">稍後再說</button>
   </div>
   <div class="settings-body">
@@ -251,7 +295,7 @@
     <button class="btn btn-quiet" value="close">關閉</button>
   </form>
   <div class="settings-body">
-    <p class="hint">助理要碰電腦上的檔案或外面的網路時，會先跳出視窗問你。這裡列的是你允許過、之後不再問的；撤銷後又會問。每日摘要後助理自己提出的建議，不管這裡怎麼設都會問。</p>
+    <p class="hint">助理要碰電腦上的檔案、外面的網路或你的 Google 資料時，會先跳出視窗問你。這裡列的是你允許過、之後不再問的；撤銷後又會問。每日摘要後助理自己提出的建議，不管這裡怎麼設都會問。</p>
     <div id="perms-list"></div>
     <h2 class="settings-section">手動加一條</h2>
     <form id="perm-form" class="add-line">

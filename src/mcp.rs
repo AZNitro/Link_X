@@ -18,7 +18,7 @@
 //! 沒有設定檔時不啟動任何 server，行為與未加入 MCP 相同。
 //!
 //! Server 用時才啟動：啟動時只探測一次工具清單就關閉；
-//! 第一次呼叫工具時重新啟動，閒置逾時（預設 60 秒）後自動關閉。
+//! 第一次呼叫工具時重新啟動，閒置逾時（預設 10 分鐘）後自動關閉。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -135,6 +135,8 @@ fn content_text(result: &Value) -> Option<String> {
         .iter()
         .map(|item| match item.get("type").and_then(Value::as_str) {
             Some("text") => item.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+            // 圖片是一長串 base64，塞給模型只會占滿上下文。
+            Some("image") => "（一張圖片，看不到內容）".to_string(),
             _ => item.to_string(),
         })
         .filter(|s| !s.is_empty())
@@ -353,6 +355,22 @@ impl McpManager {
     /// 所有連得上的 server 的工具（給模型的格式）。
     pub fn specs(&self) -> Vec<Value> {
         self.servers().values().filter_map(|s| s.tools.as_ref().ok()).flatten().cloned().collect()
+    }
+
+    /// 有沒有接上瀏覽器（登記成 `chrome` 的 server）。
+    pub fn has_browser(&self) -> bool {
+        self.servers().get("chrome").is_some_and(|s| s.tools.is_ok())
+    }
+
+    /// 把瀏覽器交給使用者：視窗移到最前面，而且這段時間不當作閒置。
+    pub async fn hold_browser(&self, keep: Duration) {
+        let pages = self.call("mcp__chrome__list_pages", &json!({})).await.unwrap_or_default();
+        let id = pages.lines().find(|l| l.contains("[selected]")).and_then(|l| l.split(':').next()?.trim().parse::<i64>().ok());
+        if let Some(id) = id {
+            let _ = self.call("mcp__chrome__select_page", &json!({"pageId": id, "bringToFront": true})).await;
+        }
+        // 時間記在未來，閒置就要從那時候才開始算；下一次呼叫會改回現在。
+        self.last_used.lock().await.insert("chrome".into(), Instant::now() + keep);
     }
 
     /// 給設定頁看的清單。

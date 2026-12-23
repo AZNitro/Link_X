@@ -2,14 +2,69 @@
 """開發用的假 LiteLLM 閘道：模擬串流、思考、工具呼叫、429、語音辨識。
 用法：python3 dev/mock_gateway.py [埠，預設 4000]   金鑰固定是 sk-test
 """
-import json, sys, time, datetime
+import base64, hashlib, json, sys, time, datetime, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = "sk-test"
-state = {"429": 0, "requests": []}
+state = {"429": 0, "requests": [], "page": "第一版公告"}
 
 def tool_call(name, args):
     return {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+# ── 假的 Google：LINK_X_GOOGLE_BASE=http://127.0.0.1:<埠>/google 時用 ──
+# 登入頁直接當作使用者按了同意。client_id 是 deny 時當作按了取消。
+google = {"codes": {}, "refresh": set(), "access": set(), "n": 0, "refreshes": 0}
+
+def google_get(path, q, auth):
+    """回傳 (狀態碼, 內容) 或 ("redirect", 網址)。"""
+    if path == "/google/auth":
+        want = {"response_type": "code", "code_challenge_method": "S256", "access_type": "offline"}
+        if any(q.get(k) != v for k, v in want.items()) or not q.get("state"): return 400, {"error": "bad request"}
+        if q["client_id"] == "deny": return "redirect", q["redirect_uri"] + "?" + urllib.parse.urlencode({"error": "access_denied", "state": q["state"]})
+        google["n"] += 1
+        code = f"code/{google['n']}"
+        google["codes"][code] = q
+        return "redirect", q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": code, "state": q["state"]})
+    if path == "/google/revoke-all":  # 測試用：當作使用者在 Google 那邊撤銷了
+        google["refresh"].clear(); google["access"].clear()
+        return 200, {}
+    if path == "/google/stats": return 200, {"refreshes": google["refreshes"], "refresh_tokens": len(google["refresh"])}
+    if auth.removeprefix("Bearer ") not in google["access"]: return 401, {"error": {"message": "Invalid Credentials"}}
+    if path == "/google/calendar/v3/calendars/primary": return 200, {"id": "me@example.com"}
+    if path == "/google/calendar/v3/users/me/calendarList":
+        return 200, {"items": [{"id": "me@example.com", "summary": "我的", "primary": True, "selected": True},
+                               {"id": "family#1@group", "summary": "家人", "selected": True},
+                               {"id": "broken", "summary": "壞的", "selected": True},
+                               {"id": "hidden", "summary": "藏起來的"}]}
+    day = q.get("timeMin", "")[:10]
+    tz = q.get("timeMin", "")[19:]
+    if path == "/google/calendar/v3/calendars/me%40example.com/events" or path == "/google/calendar/v3/calendars/me@example.com/events":
+        items = [{"summary": "牙醫約診", "location": "中山路診所", "start": {"dateTime": f"{day}T14:00:00{tz}"}, "end": {"dateTime": f"{day}T15:00:00{tz}"}}]
+        return 200, {"items": [i for i in items if q.get("q", "") in i["summary"]]}
+    if path == "/google/calendar/v3/calendars/family%231@group/events" or path == "/google/calendar/v3/calendars/family%231%40group/events":
+        return 200, {"items": [{"summary": "接小孩", "start": {"dateTime": f"{day}T09:00:00{tz}"}, "end": {"dateTime": f"{day}T09:30:00{tz}"}}]}
+    return 403, {"error": {"message": f"沒有權限 {path}"}}
+
+def google_post(path, f):
+    if path == "/google/revoke":
+        ok = f.get("token") in google["refresh"]
+        google["refresh"].discard(f.get("token"))
+        return (200 if ok else 400), {}
+    if f.get("client_secret") != "secret-test": return 401, {"error": "invalid_client"}
+    google["n"] += 1
+    access = f"access-{google['n']}"
+    if f.get("grant_type") == "authorization_code":
+        q = google["codes"].pop(f.get("code"), None)
+        ok = q and q["redirect_uri"] == f.get("redirect_uri") and q["code_challenge"] == base64.urlsafe_b64encode(hashlib.sha256(f["code_verifier"].encode()).digest()).decode().rstrip("=")
+        if not ok: return 400, {"error": "invalid_grant"}
+        refresh = f"refresh-secret-{google['n']}"
+        google["refresh"].add(refresh); google["access"].add(access)
+        # 第一張短期憑證馬上到期，逼 link_x 去換新的
+        return 200, {"access_token": access, "refresh_token": refresh, "expires_in": 60, "scope": q["scope"]}
+    if f.get("refresh_token") not in google["refresh"]: return 400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}
+    google["refreshes"] += 1
+    google["access"].add(access)
+    return 200, {"access_token": access, "expires_in": 3600}
 
 def decide(body):
     msgs = body["messages"]
@@ -21,6 +76,19 @@ def decide(body):
     if last["role"] == "user":
         text = text.split("\n\n")[-1]  # 合併過的訊息只看最後一則
     now = datetime.datetime.now()
+    asked = next((m["content"] for m in reversed(msgs) if m["role"] == "user" and not m["content"].startswith("（系統訊息）")), "")
+    if "一直查" in asked.split("\n\n")[-1]:  # 停不下來的模型：給它工具就一直用同樣的參數呼叫
+        if tools:
+            return {"calls": [tool_call("search_history", {"query": "不存在的詞"})]}
+        warned = any("已經做了" in (m.get("content") or "") for m in msgs if m["role"] == "tool")
+        return {"text": f"手上的資料整理好了，提醒={'有' if warned else '無'}"}
+    if "定時巡視" in system:  # 巡視：有網址就去看，沒變就說沒事
+        if last["role"] == "tool":
+            if "沒有變化" in text: return {"text": "沒事"}
+            return {"text": "公告有新的內容\n\n- " + text[:300]}
+        url = next((w for w in full.split() if w.startswith("http")), "")
+        if url: return {"calls": [tool_call("web_fetch", {"url": url})]}
+        return {"text": "沒事"}
     if last["role"] == "tool":
         # 把這一組工具結果全部唸出來，測試才看得出模型有沒有收到每一個
         results = []
@@ -32,6 +100,8 @@ def decide(body):
         return {"text": "（測試摘要）使用者傳過很長的訊息。"}
     if "背景替使用者完成" in system:
         w = text.split()
+        if "回報上次" in full:  # 定期任務：上一次的成果有沒有附上來
+            return {"text": "上次=" + ("有" if "[上一次的成果" in full else "無")}
         if text.startswith("工具搜尋"):  # 工具搜尋 <資料夾> <關鍵字>
             return {"calls": [tool_call("search_text", {"path": w[1], "query": w[2]})]}
         if text.startswith("工具存檔"):
@@ -53,6 +123,16 @@ def decide(body):
         return {"text": "收到長訊息"}
     if "看得到摘要嗎" in text:  # 回報系統提示裡有沒有摘要、這次送來幾則訊息
         return {"text": f"摘要={'有' if '（測試摘要）' in system else '無'}，訊息數={len(msgs)}"}
+    if "幫我留意" in text:
+        return {"calls": [tool_call("add_rule", {"text": "看 " + text.split()[-1] + " 有沒有變"})]}
+    if "存做法" in text:
+        return {"calls": [tool_call("save_skill", {"name": "寫週報", "when": "要寫每週報告的時候", "steps": "1. 先找筆記\n2. 分三段"})]}
+    if "用做法" in text:
+        if "read_skill" not in tools or "寫週報：要寫每週報告的時候" not in system: return {"text": "沒有做法"}
+        return {"calls": [tool_call("read_skill", {"name": "寫週報"})]}
+    if "上網找" in text:
+        if "web_search" not in tools: return {"text": "沒有搜尋工具"}
+        return {"calls": [tool_call("web_search", {"query": text.split()[-1]})]}
     if "記得什麼" in text:
         return {"text": f"記憶={'有' if '早上七點運動' in system else '無'}"}
     if "記住" in text:
@@ -62,6 +142,11 @@ def decide(body):
     if "排程任務" in text:
         at = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d 09:00")
         return {"calls": [tool_call("start_task", {"title": "每週整理", "instructions": "整理這週的筆記", "run_at": at, "repeat": "weekly"})]}
+    if "看行程" in text:  # 看行程 [關鍵字]
+        if "calendar_events" not in tools: return {"text": "沒有行事曆工具"}
+        return {"calls": [tool_call("calendar_events", {"query": " ".join(text.split()[1:])})]}
+    if "找舊對話" in text:  # 找舊對話 <關鍵字…>
+        return {"calls": [tool_call("search_history", {"query": " ".join(text.split()[1:])})]}
     if "抓網頁" in text:
         return {"calls": [tool_call("web_fetch", {"url": text.split()[-1]})]}
     if "全文搜尋" in text:  # 全文搜尋 <資料夾> <關鍵字>
@@ -127,9 +212,32 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
+        if self.path.startswith("/set-news?"):  # 測試用：改掉 /news 的內容
+            state["page"] = urllib.parse.unquote(self.path.split("?", 1)[1])
+            return self._json(200, {})
+        if self.path == "/news":
+            data = ("公告欄\n" + state["page"]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
+        if self.path.startswith("/searx/search?"):  # 假的 SearXNG
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            if q.get("format") != "json": return self._json(403, {})
+            hits = [] if q["q"] == "沒結果" else [{"title": f"關於{q['q']}", "url": "https://example.com/a", "content": "搜尋摘要"}]
+            return self._json(200, {"results": hits})
         if self.path == "/redir-out":  # 轉到別的網站
             self.send_response(302)
             self.send_header("Location", "http://example.org/elsewhere")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if self.path.startswith("/google/"):
+            u = urllib.parse.urlsplit(self.path)
+            code, out = google_get(u.path, dict(urllib.parse.parse_qsl(u.query)), self.headers.get("Authorization", ""))
+            if code != "redirect": return self._json(code, out)
+            self.send_response(302)
+            self.send_header("Location", out)
             self.send_header("Content-Length", "0")
             return self.end_headers()
         if not self._auth(): return
@@ -144,6 +252,8 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(n)
+        if self.path.startswith("/google/"):
+            return self._json(*google_post(self.path, dict(urllib.parse.parse_qsl(raw.decode()))))
         if not self._auth(): return
         if self.path == "/v1/audio/transcriptions":
             ok = b'name="model"' in raw and b'name="file"' in raw

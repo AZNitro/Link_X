@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS tasks(
   error        TEXT NOT NULL DEFAULT '',
   run_at       INTEGER,                        -- 排定的開始時間；NULL 代表馬上
   repeat       TEXT NOT NULL DEFAULT '',       -- 同 reminders.repeat
+  kind         TEXT NOT NULL DEFAULT '',       -- '' 是使用者交辦的；patrol 是定時巡視，做完就刪，結果寫在動態
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
@@ -77,7 +78,7 @@ CREATE TABLE IF NOT EXISTS approvals(
 );
 CREATE TABLE IF NOT EXISTS feed(
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind       TEXT NOT NULL,                    -- brief | reminder | task | notice
+  kind       TEXT NOT NULL,                    -- brief | reminder | task | patrol | notice
   title      TEXT NOT NULL,
   body       TEXT NOT NULL DEFAULT '',
   ref_id     INTEGER,
@@ -94,6 +95,23 @@ CREATE TABLE IF NOT EXISTS memories(
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   text       TEXT NOT NULL,                    -- 每個對話都會讓模型看到
   created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rules(
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  text       TEXT NOT NULL,                    -- 長期交代：每次巡視都要看的事
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pages(
+  url        TEXT PRIMARY KEY,                 -- 巡視看過的網頁，下次比對有沒有變
+  text       TEXT NOT NULL,
+  seen_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skills(
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL UNIQUE,
+  when_to_use TEXT NOT NULL,                   -- 什麼時候用。名稱和這一欄每個對話都看得到，步驟要用時才讀
+  steps      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions(
   id         TEXT PRIMARY KEY,                 -- 登入後發的隨機編號，cookie 裡放的是它，不是密語
@@ -131,6 +149,7 @@ impl Db {
         add_column(&conn, "reminders", "repeat", "TEXT NOT NULL DEFAULT ''")?;
         add_column(&conn, "tasks", "run_at", "INTEGER")?;
         add_column(&conn, "tasks", "repeat", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&conn, "tasks", "kind", "TEXT NOT NULL DEFAULT ''")?;
         // 上次關機時執行到一半的批准：不確定做完沒有，不能自動重做（可能是寫入）。
         conn.execute(
             "UPDATE approvals SET status='failed', result='程式在執行途中被關閉，不確定有沒有完成', decided_at=strftime('%s','now') WHERE status='running'",

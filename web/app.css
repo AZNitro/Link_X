@@ -314,6 +314,10 @@ button.row-title { text-align: left; background: none; border: 0; padding: 0; cu
 .settings-body code { font: .8125rem/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--muted); overflow-wrap: anywhere; }
 .add-line { display: flex; gap: .5rem; margin-top: .7rem; }
 .add-line select { width: auto; flex: none; }
+#skill-details { margin-top: .7rem; }
+#skill-details summary { cursor: pointer; font-size: .875rem; color: var(--muted); }
+.check { display: flex; align-items: center; gap: .5rem; font-size: .9375rem; color: var(--ink); margin: .5rem 0; }
+.check input { width: 1.1rem; height: 1.1rem; min-height: 0; flex: none; accent-color: var(--accent); }
 
 /* 批准視窗 */
 .approval-title { font-size: 1.0625rem; font-weight: 700; margin: .35rem 0 .6rem; overflow-wrap: anywhere; }

@@ -19,7 +19,9 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::agent;
 use crate::db;
+use crate::google;
 use crate::mcp;
+use crate::sched;
 use crate::tools;
 use crate::web;
 use crate::AppState;
@@ -74,10 +76,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/permissions", get(permissions).post(permission_add))
         .route("/permissions/{id}", axum::routing::delete(permission_delete))
         .route("/memories", get(memories).post(memory_add))
-        .route("/memories/{id}", axum::routing::delete(memory_delete))
+        .route("/memories/{id}", axum::routing::patch(memory_patch).delete(memory_delete))
+        .route("/patrol", get(patrol).post(patrol_now))
+        .route("/rules", post(rule_add))
+        .route("/rules/{id}", axum::routing::patch(rule_patch).delete(rule_delete))
+        .route("/skills", get(skills).post(skill_save))
+        .route("/skills/{id}", axum::routing::delete(skill_delete))
         .route("/mcp", get(mcp_list).post(mcp_add))
         .route("/mcp/{name}", axum::routing::delete(mcp_remove))
         .route("/mcp/{name}/test", post(mcp_test))
+        .route("/google", get(google_status).delete(google_disconnect))
+        .route("/google/connect", post(google_connect))
+        .route("/google/callback", get(google_callback))
         .route("/models", get(models))
         .route("/settings", axum::routing::put(settings_put))
         .route("/transcribe", post(transcribe).layer(DefaultBodyLimit::max(25 * 1024 * 1024)));
@@ -140,7 +150,8 @@ async fn guard(State(state): St, req: Request, next: Next) -> Response {
                 return ApiError(StatusCode::FORBIDDEN, "請求來源不是這個頁面。".into()).into_response();
             }
         }
-    let open = matches!(path, "/api/session" | "/api/login");
+    // Google 登入完轉回來的那一次是從別的網站過來的，瀏覽器不會帶登入 cookie；它靠一次性的 state 核對。
+    let open = matches!(path, "/api/session" | "/api/login" | "/api/google/callback");
     if path.starts_with("/api/") && !open && !authed(&state, headers) {
         return ApiError(StatusCode::UNAUTHORIZED, "請先登入。".into()).into_response();
     }
@@ -163,11 +174,10 @@ async fn login(State(state): St, Json(body): Json<Value>) -> Response {
         tokio::time::sleep(Duration::from_millis(800)).await; // 拖慢亂猜
         return ApiError(StatusCode::UNAUTHORIZED, "密語不對。".into()).into_response();
     }
-    let mut raw = [0u8; 32];
-    if getrandom::fill(&mut raw).is_err() {
-        return ApiError(StatusCode::INTERNAL_SERVER_ERROR, "系統給不出亂數，沒辦法登入。".into()).into_response();
-    }
-    let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let id = match google::random_hex() {
+        Ok(id) => id,
+        Err(e) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}，沒辦法登入。")).into_response(),
+    };
     if let Err(e) = state.db.exec("INSERT INTO sessions(id,created_at) VALUES(?1,?2)", params![id, db::now()]) {
         return ApiError::from(e).into_response();
     }
@@ -222,6 +232,12 @@ async fn settings_put(State(state): St, Json(body): Json<Value>) -> ApiResult {
             return Err(bad("摘要時間格式要是 HH:MM"));
         }
         state.db.kv_set("brief_time", t)?;
+    }
+    if let Some(h) = body["patrol_hours"].as_i64() {
+        if ![0, 1, 2, 4, 8, 24].contains(&h) {
+            return Err(bad("巡視間隔只能是 0（關掉）、1、2、4、8 或 24 小時"));
+        }
+        state.db.kv_set("patrol_hours", &h.to_string())?;
     }
     get_state(State(state)).await
 }
@@ -486,8 +502,8 @@ async fn task_cancel(State(state): St, Path(id): Path<i64>) -> ApiResult {
     )?;
     state.notify(json!({"type": "approvals"}));
     // 正在跑的就真的停下來，把閘道的額度還回去。
-    let running = state.running_task.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(running_id, _)| *running_id == id);
-    if let Some((_, handle)) = running {
+    let running = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    if let Some(handle) = running {
         handle.abort();
     }
     state.notify(json!({"type": "tasks"}));
@@ -543,9 +559,62 @@ async fn memory_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
     Ok(Json(json!({"ok": true, "message": res})))
 }
 
+async fn memory_patch(State(state): St, Path(id): Path<i64>, Json(mut body): Json<Value>) -> ApiResult {
+    body["id"] = json!(id);
+    memory_add(State(state), Json(body)).await
+}
+
 async fn memory_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
     state.db.exec("DELETE FROM memories WHERE id=?1", [id])?;
     state.notify(json!({"type": "memories"}));
+    Ok(Json(json!({"ok": true})))
+}
+
+// ───────────────────────── 巡視與做法庫 ─────────────────────────
+
+async fn patrol(State(state): St) -> ApiResult {
+    Ok(Json(json!({
+        "items": state.db.rows("SELECT id,text,created_at FROM rules ORDER BY id", [])?,
+        "hours": state.patrol_hours(),
+        "last_at": state.db.kv_get("patrol_at").and_then(|s| s.parse::<i64>().ok()),
+        "note": state.db.kv_get("patrol_note"),
+        "running": state.db.count("SELECT COUNT(*) FROM tasks WHERE kind='patrol' AND status IN ('queued','running')", [])? > 0,
+    })))
+}
+
+async fn patrol_now(State(state): St) -> ApiResult {
+    sched::queue_patrol(&state).map_err(|e| bad(&e))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn rule_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
+    let res = tools::execute(&state, "add_rule", &body).map_err(|e| bad(&e))?;
+    Ok(Json(json!({"ok": true, "message": res})))
+}
+
+async fn rule_patch(State(state): St, Path(id): Path<i64>, Json(mut body): Json<Value>) -> ApiResult {
+    body["id"] = json!(id);
+    rule_add(State(state), Json(body)).await
+}
+
+async fn rule_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
+    tools::execute(&state, "remove_rule", &json!({"id": id})).map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn skills(State(state): St) -> ApiResult {
+    Ok(Json(json!({"items": state.db.rows("SELECT id,name,when_to_use,steps,updated_at FROM skills ORDER BY name", [])?})))
+}
+
+/// 使用者自己在畫面上寫的，不用再批准。同名的就是修改。
+async fn skill_save(State(state): St, Json(body): Json<Value>) -> ApiResult {
+    let res = tools::execute(&state, "save_skill", &body).map_err(|e| bad(&e))?;
+    Ok(Json(json!({"ok": true, "message": res})))
+}
+
+async fn skill_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
+    state.db.exec("DELETE FROM skills WHERE id=?1", [id])?;
+    state.notify(json!({"type": "skills"}));
     Ok(Json(json!({"ok": true})))
 }
 
@@ -589,6 +658,48 @@ async fn mcp_remove(State(state): St, ConnectInfo(addr): ConnectInfo<SocketAddr>
     }
     state.notify(json!({"type": "mcp"}));
     Ok(Json(json!({"ok": true})))
+}
+
+// ───────────────────────── 連接 Google ─────────────────────────
+
+async fn google_status(State(state): St) -> ApiResult {
+    Ok(Json(state.google.status()))
+}
+
+/// 回傳 Google 同意頁的網址，由前端打開。Google 只准桌面程式轉回本機位址，
+/// 所以只能在用 127.0.0.1 或 localhost 開啟 Link_X 的瀏覽器上做（SSH 通道也可以）。
+async fn google_connect(State(state): St, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if !matches!(host_only(host), "localhost" | "127.0.0.1" | "::1") {
+        return Err(bad("連接 Google 要在電腦上用 http://127.0.0.1 開啟 Link_X 來做。連接一次之後，手機和其他裝置都能用。"));
+    }
+    let services: Vec<&str> = body["services"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let url = state.google.start(&format!("http://{host}"), &services).map_err(|e| bad(&e))?;
+    Ok(Json(json!({"url": url})))
+}
+
+async fn google_callback(State(state): St, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let get = |k: &str| q.get(k).map(String::as_str);
+    let code = get("code").ok_or(get("error").unwrap_or("沒有收到代碼"));
+    let done = match state.google.finish(get("state").unwrap_or(""), code).await {
+        // 使用者剛剛在 Google 按了同意，就是允許讀取；記進權限表，之後在權限頁可以撤銷。
+        // 先清掉舊的：這次沒勾的服務不該留著上次的權限。
+        Ok(services) => tools::revoke_google(&state).and_then(|_| services.iter().try_for_each(|s| tools::allow(&state, "google", s))),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = done {
+        state.google.set_error(&e);
+    }
+    state.notify(json!({"type": "google"}));
+    // 結果在設定頁看，不放在網址裡。
+    axum::response::Redirect::to("/?google").into_response()
+}
+
+async fn google_disconnect(State(state): St) -> ApiResult {
+    let revoked = state.google.disconnect().await?;
+    tools::revoke_google(&state)?;
+    state.notify(json!({"type": "google"}));
+    Ok(Json(json!({"ok": true, "revoked": revoked})))
 }
 
 async fn approval_decide(State(state): St, Path((id, decision)): Path<(i64, String)>) -> ApiResult {

@@ -5,6 +5,7 @@ mod agent;
 mod api;
 mod builtin;
 mod db;
+mod google;
 mod llm;
 mod mcp;
 mod sched;
@@ -28,6 +29,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// 讓 web_fetch 也能抓本機和區網的位址。預設不行。
     pub fetch_private: bool,
+    /// 自己架的 SearXNG 網址。沒設就沒有上網搜尋。
+    pub search_url: Option<String>,
 }
 
 pub struct AppState {
@@ -36,12 +39,14 @@ pub struct AppState {
     pub llm: llm::Llm,
     /// 已連線的 MCP server（沒有設定檔時為空）。
     pub mcp: Arc<mcp::McpManager>,
+    /// Google 帳號的唯讀授權。
+    pub google: google::Google,
     /// 推給所有開著的頁面的即時事件（JSON 字串）。
     pub events: broadcast::Sender<String>,
     /// 對話一次只跑一輪，避免兩個分頁同時送出時歷史交錯。
     pub chat_lock: tokio::sync::Mutex<()>,
-    /// 正在跑的背景任務（編號和中止把手），取消時用來真的停下它。
-    pub running_task: std::sync::Mutex<Option<(i64, tokio::task::AbortHandle)>>,
+    /// 還沒結束的背景任務（編號和中止把手），取消時用來真的停下它。停下來等批准的也在裡面。
+    pub running_tasks: std::sync::Mutex<std::collections::HashMap<i64, tokio::task::AbortHandle>>,
     /// 正在產生摘要的對話，避免同一個對話同時摘要兩次。
     pub summarizing: std::sync::Mutex<std::collections::HashSet<i64>>,
 }
@@ -55,12 +60,19 @@ impl AppState {
         self.db.kv_get("model").filter(|s| !s.is_empty()).unwrap_or_else(|| self.cfg.default_model.clone())
     }
 
+    /// 沒設定過時用 medium：預設模型 muse 不指定的話會用最慢的 xhigh。
+    /// 使用者在設定選了「不指定」（存成空字串）才真的不送。
     pub fn reasoning_effort(&self) -> Option<String> {
-        self.db.kv_get("reasoning_effort").filter(|s| !s.is_empty())
+        self.db.kv_get("reasoning_effort").or_else(|| Some("medium".into())).filter(|s| !s.is_empty())
     }
 
     pub fn brief_time(&self) -> String {
         self.db.kv_get("brief_time").filter(|s| s.len() == 5).unwrap_or_else(|| "08:00".into())
+    }
+
+    /// 每隔幾小時巡視一次；0 是不巡視。
+    pub fn patrol_hours(&self) -> i64 {
+        self.db.kv_get("patrol_hours").and_then(|s| s.parse().ok()).unwrap_or(4)
     }
 
     /// 在對話串裡插入一筆事件（工具結果、提醒到期、任務完成…）。不會送給模型。
@@ -145,28 +157,31 @@ async fn main() {
     }
 
     let mcp_config = PathBuf::from(env("LINK_X_MCP_CONFIG").unwrap_or_else(|| data_dir.join("mcp.json").to_string_lossy().into_owned()));
-    let mcp_idle_secs = env("LINK_X_MCP_IDLE_SECS").and_then(|v| v.parse().ok()).unwrap_or(60);
+    let mcp_idle_secs = env("LINK_X_MCP_IDLE_SECS").and_then(|v| v.parse().ok()).unwrap_or(600); // 要夠久：瀏覽器一關，等批准時開著的網頁就沒了
     let mcp = mcp::McpManager::init(mcp_config, mcp_idle_secs).await;
 
     let stream = env("LLM_STREAM").map(|v| v != "0").unwrap_or(true);
     let concurrency = env("LLM_CONCURRENCY").and_then(|v| v.parse().ok()).unwrap_or(2);
     let (events, _) = broadcast::channel(64);
+    let google = google::Google::new(&data_dir, env("LINK_X_GOOGLE_BASE"));
     let state = Arc::new(AppState {
         cfg: Config {
             app_name: env("LINK_X_NAME").unwrap_or_else(|| "Link_X".into()),
             bind,
-            default_model: env("LLM_MODEL").unwrap_or_else(|| "nemotron-lightning".into()),
+            default_model: env("LLM_MODEL").unwrap_or_else(|| "muse-glimmer-1.5".into()),
             asr_model: env("ASR_MODEL").unwrap_or_else(|| "breeze-asr-25".into()),
             token,
             data_dir,
             fetch_private: env("LINK_X_FETCH_PRIVATE").is_some_and(|v| v == "1"),
+            search_url: env("LINK_X_SEARCH_URL"),
         },
         db,
         llm: llm::Llm::new(base.clone(), key, stream, concurrency),
         mcp,
+        google,
         events,
         chat_lock: tokio::sync::Mutex::new(()),
-        running_task: std::sync::Mutex::new(None),
+        running_tasks: Default::default(),
         summarizing: Default::default(),
     });
 

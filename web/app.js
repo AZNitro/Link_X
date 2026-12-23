@@ -134,7 +134,7 @@ function md(src) {
 // ── 狀態 ──
 const S = {
   info: null, items: [], more: false,
-  approvals: [], permissions: [], tasks: [], reminders: [], goals: [], feed: [], memories: [], mcp: { items: [], editable: false },
+  approvals: [], permissions: [], tasks: [], reminders: [], goals: [], feed: [], memories: [], patrol: { items: [] }, skills: [], google: null, mcp: { items: [], editable: false },
   conversations: [], convId: Number(store.get('conv', '1')) || 1,
   streaming: false, pendingUser: null, liveText: '', thinking: false, error: null,
   openTasks: new Set(),
@@ -184,22 +184,27 @@ function showApproval(id) {
   try { args = JSON.parse(a.args) || {}; } catch { /* 顯示不了參數，至少還有摘要 */ }
   $('approval-more').hidden = pending.length < 2;
   $('approval-more').textContent = pending.length;
-  $('approval-origin').textContent = (ORIGIN_TEXT[a.origin] || ORIGIN_TEXT.chat)(a);
+  const handOver = a.tool === 'hand_over'; // 不是要權限，是請使用者去瀏覽器視窗動手
+  $('approval-title-text').textContent = handOver ? '需要你接手' : '等你決定';
+  $('approval-origin').textContent = handOver ? '到執行 Link_X 的那台電腦，在助理開的 Chrome 視窗裡處理，好了再回來按「處理好了，繼續」。只要過驗證就好，不要登入帳號。' : (ORIGIN_TEXT[a.origin] || ORIGIN_TEXT.chat)(a);
   $('approval-summary').textContent = a.summary;
   $('approval-warning').textContent = info.warning || '';
   // 完整的參數：要寫進檔案的內容、要連的網址，都看得到才按得下去
-  $('approval-detail').replaceChildren(
+  $('approval-detail').replaceChildren(...(handOver ? [] : [
     el('div', { class: 'arg-k', text: '工具' }), el('pre', { class: 'arg-v', text: a.tool }),
     ...Object.entries(args).flatMap(([k, v]) => [
       el('div', { class: 'arg-k', text: k }),
       el('pre', { class: 'arg-v', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }),
-    ]));
+    ])]));
   $('approval-remember').textContent = info.remember_label ? `「${info.remember_label}」會記下：${info.remember_scopes.map((scope) => permScope({ kind: info.remember_kind, scope })).join('、')}。之後可以在「權限」撤銷。` : '';
   $('approval-acts').replaceChildren(
-    smallBtn('批准一次', () => decide(a.id, 'approve'), true),
-    info.remember_label ? smallBtn(info.remember_label, () => decide(a.id, 'approve_always')) : null,
-    smallBtn('拒絕', () => decide(a.id, 'reject')));
-  if (!dlg.open) dlg.showModal();
+    smallBtn(handOver ? '處理好了，繼續' : '批准一次', () => decide(a.id, 'approve'), true),
+    ...(info.remember_label ? [smallBtn(info.remember_label, () => decide(a.id, 'approve_always'))] : []),
+    smallBtn(handOver ? '跳過' : '拒絕', () => decide(a.id, 'reject')));
+  if (!dlg.open) {
+    dlg.showModal();
+    if (handOver && window.Notification && Notification.permission === 'granted' && !document.hasFocus()) new Notification('需要你接手', { body: a.summary, icon: '/icon-192.png' });
+  }
 }
 const decide = (id, decision) => act(async () => {
   for (const b of $('approval-acts').querySelectorAll('button')) b.disabled = true;
@@ -424,14 +429,14 @@ function renderFeed() {
   const box = $('feed-list');
   box.replaceChildren();
   if (!S.feed.length) {
-    box.append(empty(`還沒有動態。每天 ${S.info?.brief_time || '08:00'} 有新的事就會寫一份摘要，提醒到期和任務完成也會記在這裡。`));
+    box.append(empty(`還沒有動態。每天 ${S.info?.brief_time || '08:00'} 有新的事就會寫一份摘要，提醒到期、任務完成和巡視發現的事也會記在這裡。`));
     return;
   }
   let last = null;
   for (const f of S.feed) {
     const key = startOfDay(new Date(f.created_at * 1000));
     if (key !== last) { box.append(el('h3', { class: 'day', text: dayLabel(f.created_at) })); last = key; }
-    const body = !f.body ? null : f.kind === 'brief' ? el('div', { class: 'row-body md', html: md(f.body) }) : el('div', { class: 'row-body', text: f.body });
+    const body = !f.body ? null : f.kind === 'brief' || f.kind === 'patrol' ? el('div', { class: 'row-body md', html: md(f.body) }) : el('div', { class: 'row-body', text: f.body });
     box.append(el('div', { class: 'row' },
       el('div', { class: 'row-top' }, el('span', { class: 'row-title', text: f.title }), el('span', { class: 'row-meta', text: clock(f.created_at) })),
       body));
@@ -536,11 +541,14 @@ function setCount(which, n) {
 const loadFeed = async () => { S.feed = (await api('GET', '/api/feed')).items; renderFeed(); };
 const loadApprovals = async () => { S.approvals = (await api('GET', '/api/approvals')).items; renderApprovals(); };
 const loadPermissions = async () => { S.permissions = (await api('GET', '/api/permissions')).items; renderPermissions(); };
-const PERM_KINDS = { fs_read: '可以讀取的資料夾', fs_write: '可以寫入的資料夾（也可以讀）', web: '可以連的網站', tool: '不用問就能做的動作' };
+const PERM_KINDS = { fs_read: '可以讀取的資料夾', fs_write: '可以寫入的資料夾（也可以讀）', web: '可以連的網站', google: '可以讀的 Google 資料', tool: '不用問就能做的動作' };
+const GOOGLE_SERVICES = { calendar: 'Google 行事曆', gmail: 'Gmail 信件' };
 function permScope(p) {
   if (p.kind === 'web') return p.scope === '*' ? '所有網站' : p.scope;
+  if (p.kind === 'google') return GOOGLE_SERVICES[p.scope] || p.scope;
   if (p.kind !== 'tool') return p.scope;
   if (p.scope === 'save_note') return '存筆記檔';
+  if (p.scope === 'web_search') return '上網搜尋';
   const m = /^mcp__(.+?)__(.+)$/.exec(p.scope);
   return m ? `MCP ${m[1]}::${m[2]}` : p.scope;
 }
@@ -560,7 +568,70 @@ function renderMemories() {
   if (!S.memories.length) { box.replaceChildren(el('p', { class: 'hint', text: '還沒有。' })); return; }
   box.replaceChildren(...S.memories.map((m) => el('div', { class: 'row' }, el('div', { class: 'row-top' },
     el('span', { class: 'row-body', style: 'flex:1;margin:0', text: m.text }),
+    smallBtn('改', () => editLine('要記住的事', m.text, `/api/memories/${m.id}`, loadMemories), 'quiet'),
     smallBtn('刪除', () => act(async () => { await api('DELETE', `/api/memories/${m.id}`); await loadMemories(); }), 'quiet')))));
+}
+function editLine(label, old, url, reload) {
+  const text = prompt(label, old);
+  if (text == null || !text.trim() || text.trim() === old) return;
+  act(async () => { await api('PATCH', url, { text: text.trim() }); await reload(); });
+}
+const loadPatrol = async () => { S.patrol = await api('GET', '/api/patrol'); renderPatrol(); };
+function renderPatrol() {
+  const p = S.patrol;
+  $('rules-list').replaceChildren(...p.items.map((r) => el('div', { class: 'row' }, el('div', { class: 'row-top' },
+    el('span', { class: 'row-body', style: 'flex:1;margin:0', text: r.text }),
+    smallBtn('改', () => editLine('長期交代', r.text, `/api/rules/${r.id}`, loadPatrol), 'quiet'),
+    smallBtn('刪除', () => act(async () => { await api('DELETE', `/api/rules/${r.id}`); await loadPatrol(); }), 'quiet')))));
+  $('patrol-hours').value = String(p.hours);
+  $('patrol-now').hidden = !p.items.length;
+  $('patrol-now').disabled = p.running;
+  $('patrol-now').textContent = p.running ? '正在看' : '現在看一次';
+  $('patrol-note').textContent = p.running || !p.last_at || !p.note ? '' : `上次 ${when(p.last_at)}：${p.note}`;
+}
+const loadSkills = async () => { S.skills = (await api('GET', '/api/skills')).items; renderSkills(); };
+function renderSkills() {
+  const box = $('skills-list');
+  if (!S.skills.length) { box.replaceChildren(el('p', { class: 'hint', text: '還沒有。' })); return; }
+  box.replaceChildren(...S.skills.map((s) => el('div', { class: 'row' },
+    el('div', { class: 'row-top' }, el('span', { class: 'row-title', text: s.name }),
+      smallBtn('看／改', () => {
+        $('skill-name').value = s.name; $('skill-when').value = s.when_to_use; $('skill-steps').value = s.steps;
+        $('skill-details').open = true;
+        $('skill-steps').focus();
+      }, 'quiet'),
+      smallBtn('刪除', () => { if (confirm(`刪除做法「${s.name}」？`)) act(async () => { await api('DELETE', `/api/skills/${s.id}`); await loadSkills(); }); }, 'quiet')),
+    el('div', { class: 'row-body', text: s.when_to_use }))));
+}
+const loadGoogle = async () => { S.google = await api('GET', '/api/google'); renderGoogle(); };
+function renderGoogle() {
+  const g = S.google;
+  $('google-error').textContent = g.error || '';
+  if (!g.ready && !g.connected) { $('google-box').replaceChildren(el('p', { class: 'hint', text: g.setup })); return; }
+  if (g.connected) {
+    $('google-box').replaceChildren(el('div', { class: 'row' },
+      el('div', { class: 'row-top' }, el('span', { class: 'row-title', text: g.account || 'Google 帳號' }), el('span', { class: 'status done', text: '已連接' })),
+      el('div', { class: 'row-body', text: `可以讀：${g.services.map((s) => GOOGLE_SERVICES[s] || s).join('、')}` }),
+      el('div', { class: 'row-acts' }, smallBtn('中斷連接', () => {
+        if (confirm('中斷和 Google 的連接？助理就看不到你的行事曆了。')) act(async () => {
+          const r = await api('DELETE', '/api/google');
+          await Promise.all([loadGoogle(), loadPermissions()]);
+          toast(r.revoked ? '已中斷連接' : '這裡的授權已刪除，但沒聯絡上 Google。請到 Google 帳號的「第三方應用程式」再移除一次');
+        });
+      }, 'quiet'))));
+    return;
+  }
+  const boxes = Object.entries(GOOGLE_SERVICES).map(([id, name]) => {
+    const box = el('input', { type: 'checkbox', value: id });
+    box.checked = true;
+    return { box, label: el('label', { class: 'check' }, box, id === 'gmail' ? `${name}（先授權，讀信的功能還沒做好）` : name) };
+  });
+  $('google-box').replaceChildren(...boxes.map((b) => b.label), el('div', { class: 'row-acts' }, smallBtn('連接 Google', async () => {
+    try {
+      const { url } = await api('POST', '/api/google/connect', { services: boxes.filter((b) => b.box.checked).map((b) => b.box.value) });
+      location.href = url;
+    } catch (err) { $('google-error').textContent = err.message; }
+  }, true)));
 }
 const loadMcp = async () => { S.mcp = await api('GET', '/api/mcp'); renderMcp(); };
 function renderMcp() {
@@ -597,7 +668,7 @@ async function loadInfo() {
 }
 async function loadAll() {
   await loadInfo();
-  await Promise.all([loadApprovals(), loadPermissions(), loadReminders(), loadTasks(), loadGoals(), loadFeed(), loadConversations(), loadMemories(), loadMcp()]);
+  await Promise.all([loadApprovals(), loadPermissions(), loadReminders(), loadTasks(), loadGoals(), loadFeed(), loadConversations(), loadMemories(), loadPatrol(), loadSkills(), loadGoogle(), loadMcp()]);
   await loadThread(); // 對話串要用到批准和提醒的狀態，所以放最後
 }
 
@@ -617,10 +688,14 @@ function connectEvents() {
       case 'feed': await loadFeed(); if (ev.kind !== 'reminder') toast(ev.title); break;
       case 'reminders': await loadReminders(); renderThread(); break;
       case 'goals': await loadGoals(); break;
-      case 'tasks': await loadTasks(); break;
+      case 'tasks': await Promise.all([loadTasks(), loadPatrol()]); break;
+      case 'rules': await loadPatrol(); break;
+      case 'patrol': await loadPatrol(); break;
+      case 'skills': await loadSkills(); break;
       case 'approvals': await loadApprovals(); renderThread(); break;
       case 'permissions': await loadPermissions(); break;
       case 'memories': await loadMemories(); break;
+      case 'google': await loadGoogle(); break;
       case 'mcp': await loadMcp(); break;
       case 'conversations': await loadConversations(); break;
       case 'reminder_fired':
@@ -667,6 +742,7 @@ async function openSettings() {
   const sel = $('set-model');
   sel.replaceChildren(el('option', { value: S.info.model, text: S.info.model }));
   dlg.showModal();
+  act(loadGoogle); // 授權可能在 Google 那邊被撤銷了，打開時重新看一次
   try {
     const { models } = await api('GET', '/api/models');
     const ids = models.map((m) => m.id);
@@ -736,6 +812,12 @@ async function start() {
   await loadAll();
   scrollBottom();
   connectEvents();
+  // 剛從 Google 登入頁回來：打開設定，讓使用者看到連接的結果
+  if (location.search === '?google') {
+    history.replaceState(null, '', '/');
+    await act(openSettings);
+    $('google-box').scrollIntoView({ block: 'center' });
+  }
   // 一開始就確認閘道連得到，連不到先講，不要等使用者送出才知道
   api('GET', '/api/models').catch((e) => { S.error = e.message; renderLive(); });
 }
@@ -864,6 +946,28 @@ async function init() {
       $('perm-scope').value = ''; $('perm-error').textContent = '';
       await loadPermissions();
     } catch (err) { $('perm-error').textContent = err.message; }
+  });
+  // 長期交代
+  $('rule-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('POST', '/api/rules', { text: $('rule-text').value });
+      $('rule-text').value = ''; $('rule-error').textContent = '';
+      await loadPatrol();
+    } catch (err) { $('rule-error').textContent = err.message; }
+  });
+  $('patrol-now').addEventListener('click', () => act(async () => { await api('POST', '/api/patrol'); await loadPatrol(); }));
+  $('patrol-hours').addEventListener('change', (e) => act(async () => { await api('PUT', '/api/settings', { patrol_hours: Number(e.target.value) }); }));
+  // 做法庫
+  $('skill-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    try {
+      const r = await api('POST', '/api/skills', { name: $('skill-name').value, when: $('skill-when').value, steps: $('skill-steps').value });
+      f.reset(); formError(f, ''); $('skill-details').open = false;
+      toast(r.message);
+      await loadSkills();
+    } catch (err) { formError(f, err.message); }
   });
   $('memory-form').addEventListener('submit', async (e) => {
     e.preventDefault();
