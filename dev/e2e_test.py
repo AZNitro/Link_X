@@ -742,5 +742,14 @@ else:
     location(location(connect()[1]["url"]))
     check("Google：在同意頁按取消", google()["connected"] is False and "取消" in google()["error"], google())
 
+# 暖機：啟動時先送一次，開頭要跟真正的對話一字不差（不然閘道的快取用不到），剛用過就不再送
+def gateway_requests(): return json.load(urllib.request.urlopen(GATEWAY + "/requests"))
+reqs = gateway_requests()
+warm = [q for q in reqs if q.get("max_tokens") == 1]
+chats = [q for q in reqs if q.get("tools") and "max_tokens" not in q]
+check("暖機：啟動時送一次，開頭和第一次對話完全一樣", len(warm) == 1 and reqs[0] is warm[0] and warm[0]["tools"] == chats[0]["tools"] and warm[0]["messages"][0] == chats[0]["messages"][0], [q["messages"][0]["content"][-300:] for q in (warm + chats)[:2]])
+s, r = j("POST", "/api/warm"); time.sleep(0.5)
+check("暖機：剛用過就不再送", s == 200 and len(gateway_requests()) == len(reqs), (s, r))
+
 print("\n" + ("全部通過" if not fails else f"{len(fails)} 項失敗：" + "、".join(fails)))
 sys.exit(1 if fails else 0)

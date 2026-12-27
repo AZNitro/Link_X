@@ -90,6 +90,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/google/connect", post(google_connect))
         .route("/google/callback", get(google_callback))
         .route("/models", get(models))
+        .route("/warm", post(warm))
         .route("/settings", axum::routing::put(settings_put))
         .route("/transcribe", post(transcribe).layer(DefaultBodyLimit::max(25 * 1024 * 1024)));
 
@@ -245,6 +246,12 @@ async fn settings_put(State(state): St, Json(body): Json<Value>) -> ApiResult {
         state.db.kv_set("push_details", if on { "1" } else { "" })?;
     }
     get_state(State(state)).await
+}
+
+/// 使用者點進輸入框，可能要開口了：在背景先暖機，不讓畫面等。
+async fn warm(State(state): St) -> ApiResult {
+    tokio::spawn(async move { crate::agent::warm(&state).await });
+    Ok(Json(json!({})))
 }
 
 /// 手機通知：開（每次開都換一個新的主題）、關、傳一則測試。

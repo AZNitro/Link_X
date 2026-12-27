@@ -869,6 +869,7 @@ async function init() {
 
   // 對話
   const input = $('input');
+  input.addEventListener('focus', () => api('POST', '/api/warm').catch(() => {})); // 打字的時候模型先準備，剛用過的話伺服器會略過
   input.addEventListener('input', autosize);
   input.addEventListener('keydown', (e) => {
     // 注音、倉頡選字時的 Enter 不能送出；觸控裝置的 Enter 當換行
