@@ -205,7 +205,7 @@ async fn get_state(State(state): St) -> ApiResult {
         "reasoning_effort": state.reasoning_effort().unwrap_or_default(),
         "brief_time": state.brief_time(),
         "asr_model": state.cfg.asr_model,
-        "push": {"topic": crate::push::topic(&state), "server": state.cfg.ntfy_url},
+        "push": {"topic": crate::push::topic(&state), "details": crate::push::details(&state), "server": state.cfg.ntfy_url},
         "gateway": state.llm.base,
         "auth_required": state.cfg.token.is_some(),
         "now": db::now(),
@@ -240,6 +240,9 @@ async fn settings_put(State(state): St, Json(body): Json<Value>) -> ApiResult {
             return Err(bad("巡視間隔只能是 0（關掉）、1、2、4、8 或 24 小時"));
         }
         state.db.kv_set("patrol_hours", &h.to_string())?;
+    }
+    if let Some(on) = body["push_details"].as_bool() {
+        state.db.kv_set("push_details", if on { "1" } else { "" })?;
     }
     get_state(State(state)).await
 }

@@ -102,7 +102,7 @@ impl AppState {
         ) {
             eprintln!("寫入動態失敗：{e}");
         }
-        push::queue(self, title);
+        push::feed(self, kind, title);
         self.notify(json!({"type": "feed", "kind": kind, "title": title}));
     }
 }

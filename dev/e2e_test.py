@@ -275,7 +275,12 @@ if "/ntfy" in j("GET", "/api/state")[1]["push"]["server"]:
     check("手機通知：測試送得到，主題夠長猜不到", len(got) == 1 and got[0]["topic"] == topic and len(topic) >= 32, got)
     conv = j("POST", "/api/conversations")[1]["id"]
     chat("10 分鐘後提醒我", conv)  # 假模型會設成現在
-    check("手機通知：提醒到期會送", any(p["message"] == "提醒：喝水" for p in pushed("喝水")), pushed("喝水"))
+    got = pushed("你有一個提醒")
+    check("手機通知：提醒到期會送，預設不帶內容", any(p["message"] == "你有一個提醒" for p in got) and not any("喝水" in p["message"] for p in got), got)
+    j("PUT", "/api/settings", {"push_details": True})
+    chat("10 分鐘後提醒我", conv)
+    check("手機通知：打開「顯示內容」才帶提醒的內容", any(p["message"] == "提醒：喝水" for p in pushed("喝水")), pushed("喝水"))
+    check("手機通知：設定可以再關掉", j("PUT", "/api/settings", {"push_details": False})[1]["push"]["details"] is False)
     ap = [e["approval_id"] for e in chat("把這個存成筆記", conv) if e["type"] == "approval"][0]
     check("手機通知：剛提出的先不吵", not any("等你決定" in p["message"] for p in pushed("等你決定", 3)))
     got = pushed("等你決定", 15); time.sleep(6)
