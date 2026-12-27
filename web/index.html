@@ -219,6 +219,11 @@
       <option value="dark">深色</option>
     </select>
 
+    <h2 class="settings-section">手機通知</h2>
+    <p class="hint">提醒到期、任務完成、巡視有發現、有事等你決定超過一分鐘時，通知你的手機，網頁關著也收得到。用免費的 ntfy，不用註冊。提醒的內容和任務名稱會經過 <span id="push-server">ntfy.sh</span>，它的管理者看得到；等你決定的事只說有事，不說內容。</p>
+    <div id="push-box"></div>
+    <p class="form-error" id="push-error" role="alert"></p>
+
     <h2 class="settings-section">連接 Google</h2>
     <p class="hint">登入一次，助理就能看你的行事曆。只有讀取：不能寄信、改行程或刪除東西。查到的內容會送給你選的模型；選 claude-* 這類雲端模型時，內容會離開你的機器。要不要每次都問你，在「權限」頁決定。</p>
     <div id="google-box"></div>

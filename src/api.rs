@@ -62,6 +62,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/chat", post(chat))
         .route("/events", get(events))
         .route("/feed", get(feed))
+        .route("/push/{action}", post(push_set))
         .route("/brief", post(brief_now))
         .route("/reminders", get(reminders).post(reminder_add))
         .route("/reminders/{id}/done", post(reminder_done))
@@ -204,6 +205,7 @@ async fn get_state(State(state): St) -> ApiResult {
         "reasoning_effort": state.reasoning_effort().unwrap_or_default(),
         "brief_time": state.brief_time(),
         "asr_model": state.cfg.asr_model,
+        "push": {"topic": crate::push::topic(&state), "server": state.cfg.ntfy_url},
         "gateway": state.llm.base,
         "auth_required": state.cfg.token.is_some(),
         "now": db::now(),
@@ -238,6 +240,17 @@ async fn settings_put(State(state): St, Json(body): Json<Value>) -> ApiResult {
             return Err(bad("巡視間隔只能是 0（關掉）、1、2、4、8 或 24 小時"));
         }
         state.db.kv_set("patrol_hours", &h.to_string())?;
+    }
+    get_state(State(state)).await
+}
+
+/// 手機通知：開（每次開都換一個新的主題）、關、傳一則測試。
+async fn push_set(State(state): St, Path(action): Path<String>) -> ApiResult {
+    match action.as_str() {
+        "on" => state.db.kv_set("ntfy_topic", &format!("link-x-{}", &crate::google::random_hex()?[..32]))?,
+        "off" => state.db.kv_set("ntfy_topic", "")?,
+        "test" => crate::push::send(&state, "測試通知：收得到就設定好了").await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?,
+        _ => return Err(bad("只能 on、off 或 test")),
     }
     get_state(State(state)).await
 }

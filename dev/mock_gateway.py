@@ -6,7 +6,7 @@ import base64, hashlib, json, sys, time, datetime, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = "sk-test"
-state = {"429": 0, "requests": [], "page": "第一版公告"}
+state = {"429": 0, "requests": [], "page": "第一版公告", "pushed": []}
 
 def tool_call(name, args):
     return {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
@@ -217,6 +217,8 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/set-news?"):  # 測試用：改掉 /news 的內容
             state["page"] = urllib.parse.unquote(self.path.split("?", 1)[1])
             return self._json(200, {})
+        if self.path == "/ntfy-sent":
+            return self._json(200, state["pushed"])
         if self.path == "/news":
             data = ("公告欄\n" + state["page"]).encode()
             self.send_response(200)
@@ -256,6 +258,9 @@ class H(BaseHTTPRequestHandler):
         raw = self.rfile.read(n)
         if self.path.startswith("/google/"):
             return self._json(*google_post(self.path, dict(urllib.parse.parse_qsl(raw.decode()))))
+        if self.path == "/ntfy":  # 假的 ntfy：LINK_X_NTFY_URL=http://127.0.0.1:<埠>/ntfy
+            state["pushed"].append(json.loads(raw))
+            return self._json(200, {})
         if not self._auth(): return
         if self.path == "/v1/audio/transcriptions":
             ok = b'name="model"' in raw and b'name="file"' in raw

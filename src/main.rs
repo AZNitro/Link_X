@@ -8,6 +8,7 @@ mod db;
 mod google;
 mod llm;
 mod mcp;
+mod push;
 mod sched;
 mod tools;
 mod web;
@@ -31,6 +32,10 @@ pub struct Config {
     pub fetch_private: bool,
     /// 自己架的 SearXNG 網址。沒設就沒有上網搜尋。
     pub search_url: Option<String>,
+    /// 手機通知送到哪個 ntfy 伺服器。
+    pub ntfy_url: String,
+    /// 等批准的事放多久沒人理，才通知手機（秒）。
+    pub push_wait_secs: i64,
 }
 
 pub struct AppState {
@@ -97,6 +102,7 @@ impl AppState {
         ) {
             eprintln!("寫入動態失敗：{e}");
         }
+        push::queue(self, title);
         self.notify(json!({"type": "feed", "kind": kind, "title": title}));
     }
 }
@@ -177,6 +183,8 @@ async fn main() {
             data_dir,
             fetch_private: env("LINK_X_FETCH_PRIVATE").is_some_and(|v| v == "1"),
             search_url: env("LINK_X_SEARCH_URL"),
+            ntfy_url: env("LINK_X_NTFY_URL").unwrap_or_else(|| "https://ntfy.sh".into()),
+            push_wait_secs: env("LINK_X_PUSH_WAIT_SECS").and_then(|v| v.parse().ok()).unwrap_or(60),
         },
         db,
         llm: llm::Llm::new(base.clone(), key, stream, concurrency),

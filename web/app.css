@@ -320,6 +320,10 @@ button.row-title { text-align: left; background: none; border: 0; padding: 0; cu
 .settings-row { display: flex; gap: .5rem; justify-content: space-between; margin-top: 1.25rem; }
 .settings-body .row-top { align-items: center; }
 .settings-body code { font: .8125rem/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--muted); overflow-wrap: anywhere; }
+.steps { margin: .6rem 0 0; padding-left: 1.3rem; font-size: .875rem; }
+.steps a { color: var(--teal); }
+.topic { display: block; margin: .3rem 0; padding: .4rem .6rem; border-radius: 8px; background: var(--inset); overflow-wrap: anywhere; user-select: all; }
+.link-btn { display: inline-flex; align-items: center; color: inherit; text-decoration: none; }
 .add-line { display: flex; gap: .5rem; margin-top: .7rem; }
 .add-line select { width: auto; flex: none; }
 #skill-details { margin-top: .7rem; }

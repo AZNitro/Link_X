@@ -258,6 +258,32 @@ s, r = j("POST", f"/api/approvals/{ap}/approve")
 s2, a = j("GET", "/api/approvals")
 check("刪對話：還沒決定的請求一起消失、不會再執行", s == 409 and not [x for x in a["items"] if x["id"] == ap] and len(notes()) == before, (s, r))
 
+# 手機通知（link_x 用 LINK_X_NTFY_URL=<假閘道>/ntfy LINK_X_PUSH_WAIT_SECS=8 啟動才測；沒設的話會送到真的 ntfy.sh，所以略過）
+if "/ntfy" in j("GET", "/api/state")[1]["push"]["server"]:
+    def pushed(word, secs=8):
+        """等到有一則通知提到 word，回傳全部收到的。"""
+        for _ in range(int(secs / 0.3)):
+            got = json.load(urllib.request.urlopen(GATEWAY + "/ntfy-sent"))
+            if any(word in p["message"] for p in got): break
+            time.sleep(0.3)
+        return got
+    check("手機通知：沒開啟就什麼都不送", pushed("", 1) == [] and j("GET", "/api/state")[1]["push"]["topic"] is None)
+    check("手機通知：沒開啟時測試會說清楚", j("POST", "/api/push/test")[0] == 502)
+    topic = j("POST", "/api/push/on")[1]["push"]["topic"]
+    j("POST", "/api/push/test")
+    got = pushed("測試通知")
+    check("手機通知：測試送得到，主題夠長猜不到", len(got) == 1 and got[0]["topic"] == topic and len(topic) >= 32, got)
+    conv = j("POST", "/api/conversations")[1]["id"]
+    chat("10 分鐘後提醒我", conv)  # 假模型會設成現在
+    check("手機通知：提醒到期會送", any(p["message"] == "提醒：喝水" for p in pushed("喝水")), pushed("喝水"))
+    ap = [e["approval_id"] for e in chat("把這個存成筆記", conv) if e["type"] == "approval"][0]
+    check("手機通知：剛提出的先不吵", not any("等你決定" in p["message"] for p in pushed("等你決定", 3)))
+    got = pushed("等你決定", 15); time.sleep(6)
+    got = [p for p in pushed("等你決定") if "等你決定" in p["message"]]
+    check("手機通知：等太久才送，只送一次，不含內容", len(got) == 1 and "筆記" not in got[0]["message"], got)
+    j("POST", f"/api/approvals/{ap}/reject")
+    check("手機通知：關閉後主題就拿掉", j("POST", "/api/push/off")[1]["push"]["topic"] is None)
+
 # 16 檔案工具的批准（要在 mcp.json 登記 dev/mock_mcp.py，沒有就略過）
 conv = j("POST", "/api/conversations")[1]["id"]
 a_dir, b_dir = os.path.realpath(DATA + "/mcp_a"), os.path.realpath(DATA + "/mcp_b")

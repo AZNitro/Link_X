@@ -141,6 +141,7 @@ export LINK_X_TOKEN=<一串夠長的隨機字>
 | `LINK_X_MCP_CONFIG` | `<資料目錄>/mcp.json` | MCP server 設定檔路徑，沒有此檔案時不啟用 MCP |
 | `LINK_X_FETCH_PRIVATE` | 無 | 設 `1` 才讓「抓網頁」連本機和內部網路的位址（預設擋掉） |
 | `LINK_X_SEARCH_URL` | 無 | 自己的 SearXNG 網址，例如 `http://127.0.0.1:8888`；設了才有上網搜尋 |
+| `LINK_X_NTFY_URL` | `https://ntfy.sh` | 手機通知用的 ntfy 伺服器 |
 | `LLM_STREAM` | `1` | 設 `0` 改用非串流，除錯用 |
 | `TZ` | 系統時區 | 提醒時間用的時區，例如 `Asia/Taipei` |
 
@@ -162,6 +163,16 @@ HTTPS（抓 `https://` 的網頁、接 `https://` 的閘道）預設就編進去
 - 要看的網頁由程式逐行跟上次比，多了、少了哪幾行直接告訴模型，不靠它自己記。時間、瀏覽人數這種每次都在變的行也會算有變，要不要通知由模型判斷。
 - 權限跟平常一樣：沒允許過的網站會先問你，批准時選「以後都允許這個網站」，之後就能自己看。
 - 整趟失敗（例如閘道連不到）只通知第一次，修好之前不會一直講。
+
+### 手機通知
+
+在「設定 → 手機通知」開啟，照畫面在手機裝 [ntfy](https://ntfy.sh)、訂閱那個主題，再按「傳一則測試」。網頁關著也收得到，但 Link_X 本身要在跑。
+
+- 會通知：提醒到期、每日摘要、背景任務完成或失敗、巡視有發現，以及有事等你決定超過一分鐘。
+- 只送標題，例如「提醒：喝水」、任務名稱；不送內文。等你決定的事只說有事，不說內容。
+- 通知會經過 ntfy.sh，沒有端對端加密，那裡會保留約 12 小時，所以不要把密碼寫進提醒。不想經過別人的伺服器，可以自己架 ntfy，再設 `LINK_X_NTFY_URL`。
+- 主題名稱是隨機產生的，知道它的人就看得到通知。外流了就關閉再開啟，會換一個新的，手機要重新訂閱。
+- 在通知上不能直接按批准，要打開 Link_X。
 
 ### 上網搜尋
 
@@ -230,6 +241,7 @@ src/google.rs  Google 登入、憑證保管、讀行事曆
 src/mcp.rs     MCP server 的啟動、呼叫與管理
 src/agent.rs   對話迴圈、每日摘要、背景任務、巡視
 src/sched.rs   排程：提醒到期、每日摘要、巡視、任務佇列
+src/push.rs    手機通知（ntfy）
 src/api.rs     HTTP 端點、登入、來源檢查
 src/web.rs     把前端檔案編進執行檔
 web/           前端（HTML、CSS、JS，沒有建置步驟）
@@ -333,6 +345,8 @@ mkdir -p /tmp/pd && echo '{"mcpServers":{"filesystem":{"command":"python3","args
 沒加的話會改成確認「本機位址抓不了」，其餘照跑。
 
 假閘道也會扮演 SearXNG：加 `LINK_X_SEARCH_URL=http://127.0.0.1:4000/searx` 才會測上網搜尋。
+
+假閘道也會扮演 ntfy：加 `LINK_X_NTFY_URL=http://127.0.0.1:4000/ntfy LINK_X_PUSH_WAIT_SECS=8` 才會測手機通知。
 
 假閘道也會扮演 Google：啟動 Link_X 時加 `LINK_X_GOOGLE_BASE=http://127.0.0.1:4000/google` 才會測連接 Google 和行事曆，沒加就略過。
 這個變數只給測試用，平常不要設。
