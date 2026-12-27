@@ -79,6 +79,16 @@ cargo run --release
 
 瀏覽器開 <http://127.0.0.1:8787>。
 
+不想每次都設環境變數，可以用重啟腳本（Linux，要有 systemd）。金鑰存在 `data/link_x.env`，不進 git，只有你讀得到：
+
+```bash
+bash dev/restart.sh setkey    # 第一次：貼上金鑰，輸入時不顯示
+bash dev/restart.sh           # 編譯、停掉舊的、在背景啟動新的
+```
+
+其他環境變數也寫在那個檔案，一行一個 `名稱=值`。看記錄用 `journalctl --user -u link_x`，停止用 `systemctl --user stop link_x`。
+它在你登入這台電腦期間會一直跑，重開機後要再執行一次。
+
 ### 做法二：在 GB10 上跑
 
 好處是不關機，每日摘要和提醒會一直運作。有兩件事要先注意：
@@ -200,6 +210,14 @@ HTTPS（抓 `https://` 的網頁、接 `https://` 的閘道）預設就編進去
 - 思考量預設是 `medium`。`muse-glimmer-1.5` 選「不指定」會用最慢的 `xhigh`。
 - 模型清單裡的 `claude-*` 是閘道轉送到雲端的，對話內容會離開 GB10。
 
+### 速度
+
+每次呼叫模型，記錄檔會多一行 `LLM …`，寫著輸入長度、閘道重用了多少（快取）、第一個字和全部花了幾秒，不記內容。
+
+裝了 filesystem 和 Chrome 兩個 MCP server 時，光工具清單和規則就約 12,000 個 token。閘道只能重用「從頭開始都一樣」的部分，
+所以會變的東西（現在時間、目標和提醒的狀態）一律附在最後一則訊息的結尾，不要加進 `system_prompt`。
+改了提示之後，可以用 `dev/speed_test.py` 量一次。
+
 ## 程式結構
 
 ```
@@ -294,6 +312,7 @@ python3 dev/mock_gateway.py 4000 &                       # 假閘道，金鑰 sk
 GB10_LLM_KEY=sk-test LINK_X_DATA=/tmp/pd cargo run &    # Link_X
 cargo test                                               # 單元測試
 python3 dev/e2e_test.py http://127.0.0.1:8787 /tmp/pd    # 端到端測試，要用全新的資料夾（假閘道不在 4000 埠時，第三個參數給它的網址）
+python3 dev/speed_test.py http://127.0.0.1:8787 link_x.log  # 用真的閘道量速度，也要用測試用的資料夾，link_x.log 是 Link_X 的輸出
 python3 dev/ui_check.py /tmp/shots                       # 用無頭瀏覽器操作介面並截圖（需要 playwright，資料夾也要是全新的）
 ```
 
@@ -320,12 +339,12 @@ mkdir -p /tmp/pd && echo '{"mcpServers":{"filesystem":{"command":"python3","args
 
 ## 已知限制
 
-- 只用假閘道測過，還沒接過真的 GB10 閘道。真模型的工具呼叫行為可能和假閘道不同。
+- 自動測試用的是假閘道。真的 GB10 閘道和 `muse-glimmer-1.5` 只手動測過對話、提醒、搜尋、瀏覽器和巡視。
 - Quest 3、iPhone、Android 實機都還沒測過；桌面版和手機尺寸是用 Chrome 測的。
 - 連接 Google 只用假的 Google 測過，還沒接過真的帳號。
-- 上網搜尋接過真的 SearXNG，但還沒配真的模型測過。沒接 SearXNG 時，抓網頁要你或模型給得出完整網址。
+- 沒接 SearXNG 時，抓網頁要你或模型給得出完整網址。
 - 還讀不到信件。
-- 巡視有沒有事由模型判斷，可能漏講或多講；只用假模型測過。
+- 巡視有沒有事由模型判斷，可能漏講或多講。
 - 背景任務一次跑一個。停下來等你批准的不佔位置，後面的會先跑；最多同時開著 4 個。
 - 一次回答和背景任務都最多用 12 輪工具。用完會交出目前的結果並註明可能還沒做完，不會自動接著做。
 - 背景任務能用的工具只有找字、找以前的對話、讀 PDF、抓網頁、看行事曆、上網搜尋、讀做法、存筆記和 MCP 工具；它不能設提醒、改目標，也不能再開別的任務。

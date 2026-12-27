@@ -155,11 +155,12 @@ fn web_hint(state: &AppState) -> String {
     hint
 }
 
+/// 開頭的系統提示。會一直變的東西（時間、目前狀態）不要放進來：閘道只能重用「從頭開始都一樣」的部分，
+/// 前面變一個字，後面整段歷史都要重算。那些放在 `with_status`。
 /// `summary` 是這個對話較早內容的摘要（沒有就是空字串）。
 fn system_prompt(state: &AppState, summary: &str) -> String {
     format!(
-        "你是「{name}」，使用者的個人助理。一律用繁體中文（台灣用語）回答，除非使用者要求別的語言。回答簡短直接，不要客套。\n\
-         {now}\n\n\
+        "你是「{name}」，使用者的個人助理。一律用繁體中文（台灣用語）回答，除非使用者要求別的語言。回答簡短直接，不要客套。\n\n\
          你可以用工具替使用者做事：設定提醒、管理目標、把較長的工作交給背景任務、把內容存成筆記、記住使用者的偏好、\
          在資料夾裡找檔案內容（search_text）、讀 PDF（read_pdf）、{web}。\
          以前的對話可以用 search_history 找。名稱以 mcp__ 開頭的是外掛的 MCP 工具。\n\
@@ -181,10 +182,10 @@ fn system_prompt(state: &AppState, summary: &str) -> String {
          - 工具回報失敗時，照實告訴使用者原因，不要假裝成功。\n\
          - 使用者提到以前聊過、但這個對話裡看不到的事，先用 search_history 找，不要說不記得。\n\
          - {google}不知道的事就說不知道。\n\
-         - 工具成功後用一句話確認結果即可。\n\n\
-         {memories}{rules}{skills}目前狀態：\n{snap}{summary}",
+         - 工具成功後用一句話確認結果即可。\n\
+         - 最後一則訊息的結尾，系統會附上「{STATUS_MARK}」。那不是使用者說的，也不是工具的結果，需要時參考就好，不用提起或回應它。\n\n\
+         {memories}{rules}{skills}{summary}",
         name = state.cfg.app_name,
-        now = now_line(),
         google = if state.google.has("calendar") {
             "問到行程、有沒有空，用 calendar_events 查，不要憑印象回答；只能看，不能改行程。讀不到信件。"
         } else {
@@ -194,9 +195,19 @@ fn system_prompt(state: &AppState, summary: &str) -> String {
         memories = memories_block(state),
         rules = rules_block(state),
         skills = skills_block(state),
-        snap = snapshot(state),
         summary = if summary.is_empty() { String::new() } else { format!("\n[這個對話較早的內容摘要]\n{summary}\n") },
     )
+}
+
+/// 附在最後一則訊息結尾的那一段，開頭用這個標題。
+const STATUS_MARK: &str = "[系統附註：現在時間和目前狀態]";
+
+/// 把現在時間和目前狀態接在最後一則訊息後面。只在送出前加，不存進資料庫，所以下一輪送的歷史仍然跟這一輪一樣。
+fn with_status(mut msgs: Vec<Value>, now: &str, snap: &str) -> Vec<Value> {
+    if let Some(last) = msgs.last_mut() {
+        last["content"] = json!(format!("{}\n\n{STATUS_MARK}\n{now}\n{snap}", last["content"].as_str().unwrap_or("")));
+    }
+    msgs
 }
 
 /// 從資料庫取出某個對話的最近訊息，整理成模型接受的順序。
@@ -533,11 +544,14 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
 
     let mut use_tools = true;
     let mut repeats = Repeats::default();
+    // 整輪用同一個時間：「10 分鐘後」是從使用者說話時算起，中途跳一分鐘會讓模型以為自己算錯。
+    let now = now_line();
     for _ in 0..MAX_ROUNDS {
         let conv = state.db.rows("SELECT summary,summary_upto FROM conversations WHERE id=?1", [conversation_id])?;
         let (summary, upto) = conv.first().map(|c| (c["summary"].as_str().unwrap_or(""), c["summary_upto"].as_i64().unwrap_or(0))).unwrap_or(("", 0));
         let mut msgs = vec![json!({"role": "system", "content": system_prompt(state, summary)})];
         msgs.extend(history(state, conversation_id, upto));
+        let msgs = with_status(msgs, &now, &snapshot(state));
 
         let call = |with_tools: bool| {
             let txc = tx.clone();
@@ -622,6 +636,7 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
     let (summary, upto) = conv.first().map(|c| (c["summary"].as_str().unwrap_or(""), c["summary_upto"].as_i64().unwrap_or(0))).unwrap_or(("", 0));
     let mut msgs = vec![json!({"role": "system", "content": system_prompt(state, summary)})];
     msgs.extend(history(state, conversation_id, upto));
+    let msgs = with_status(msgs, &now, &snapshot(state));
     let _ = tx.send(json!({"type": "delta", "text": OUT_OF_ROUNDS}));
     let text = finish_without_tools(state, &opts, msgs, &tool_specs, |c| {
         let _ = match c {
@@ -1027,6 +1042,17 @@ mod tests {
         assert_eq!(page_diff("甲\n乙\n", "甲\n\n乙"), None);
         let d = page_diff("甲\n價格 100\n", "甲\n價格 80\n").unwrap();
         assert!(d.contains("多了這些行：\n  價格 80") && d.contains("少了這些行：\n  價格 100") && !d.contains("甲"), "{d}");
+    }
+
+    #[test]
+    fn status_goes_last_and_leaves_the_rest_alone() {
+        let msgs = vec![json!({"role": "system", "content": "規則"}), json!({"role": "user", "content": "哈囉"})];
+        let a = with_status(msgs.clone(), "09:00", "無");
+        let b = with_status(msgs.clone(), "09:01", "有一個目標");
+        assert_eq!(a[..1], msgs[..1]);
+        for m in [&a, &b] {
+            assert!(m[1]["content"].as_str().unwrap().starts_with(&format!("哈囉\n\n{STATUS_MARK}\n09:0")));
+        }
     }
 
     #[test]

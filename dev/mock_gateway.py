@@ -67,7 +67,8 @@ def google_post(path, f):
     return 200, {"access_token": access, "expires_in": 3600}
 
 def decide(body):
-    msgs = body["messages"]
+    # 結尾附的時間和狀態不是使用者說的，先拿掉再看他說什麼
+    msgs = [{**m, "content": (m.get("content") or "").split("\n\n[系統附註：")[0]} for m in body["messages"]]
     tools = [t["function"]["name"] for t in body.get("tools", [])]
     last = msgs[-1]
     system = msgs[0]["content"] if msgs[0]["role"] == "system" else ""
