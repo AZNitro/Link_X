@@ -296,7 +296,7 @@ if not ap:
     print("略過 檔案工具（沒有設定 MCP）")
 else:
     info = next(x for x in pending() if x["id"] == ap[0])["info"]
-    check("檔案：批准視窗拿得到可以記住的範圍", info["remember_scopes"] == [a_dir] and "讀取" in info["remember_label"], info)
+    check("檔案：批准視窗拿得到可以記住的範圍", [r["scope"] for r in info["remember"]] == [a_dir] and "讀取" in info["remember_label"], info)
     s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
     check("檔案：第一次要問，選「以後都允許」後記下資料夾", r["status"] == "approved" and r["remembered"] == [a_dir], r)
     check("檔案：權限表多一條讀取規則", [(p["kind"], p["scope"]) for p in perms()] == [("fs_read", a_dir)], perms())
@@ -408,7 +408,7 @@ conv = j("POST", "/api/conversations")[1]["id"]
 ev = chat("把這個存成筆記", conv)
 ap = [e["approval_id"] for e in ev if e["type"] == "approval"][0]
 info = next(x for x in pending() if x["id"] == ap)["info"]
-check("存筆記：批准視窗有「以後都允許」", info["remember_scopes"] == ["save_note"] and info["remember_label"], info)
+check("存筆記：批准視窗有「以後都允許」", [r["scope"] for r in info["remember"]] == ["save_note"] and info["remember_label"], info)
 s, r = j("POST", f"/api/approvals/{ap}/approve_always")
 check("存筆記：記下來了", r["status"] == "approved" and r["remembered"] == ["save_note"], r)
 wait_reply(conv, 1)
@@ -426,7 +426,7 @@ ev = chat(f"抓網頁 {GATEWAY}/page", conv)
 ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
 check("抓網頁：第一次連這個網站要問", len(ap) == 1 and "tool" not in types(ev), ev)
 info = next(x for x in pending() if x["id"] == ap[0])["info"]
-check("抓網頁：可以記住的是網站，不是整個網路", info["remember_scopes"] == ["127.0.0.1"] and "網站" in info["remember_label"], info)
+check("抓網頁：可以記住的是網站，不是整個網路", [r["scope"] for r in info["remember"]] == ["127.0.0.1"] and "網站" in info["remember_label"], info)
 s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
 if "內部網路" in r["result"]:
     check("抓網頁：預設不抓本機和內部網路的位址", r["status"] == "failed" and r["remembered"] == [], r)

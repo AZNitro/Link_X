@@ -196,7 +196,7 @@ function showApproval(id) {
       el('div', { class: 'arg-k', text: k }),
       el('pre', { class: 'arg-v', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }),
     ])]));
-  $('approval-remember').textContent = info.remember_label ? `「${info.remember_label}」會記下：${info.remember_scopes.map((scope) => permScope({ kind: info.remember_kind, scope })).join('、')}。之後可以在「權限」撤銷。` : '';
+  $('approval-remember').textContent = info.remember_label ? `「${info.remember_label}」會記下：${info.remember.map(permScope).join('、')}。之後可以在「權限」撤銷。` : '';
   $('approval-acts').replaceChildren(
     smallBtn(handOver ? '處理好了，繼續' : '批准一次', () => decide(a.id, 'approve'), true),
     ...(info.remember_label ? [smallBtn(info.remember_label, () => decide(a.id, 'approve_always'))] : []),

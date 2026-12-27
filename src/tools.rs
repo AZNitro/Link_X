@@ -303,13 +303,47 @@ pub fn need(name: &str, args: &Value) -> Option<Need> {
     Some(Need { kind: "tool", scopes: Vec::new(), remember: false })
 }
 
+/// 瀏覽器工具除了工具本身，還會碰到電腦上的檔案時，另外需要的資料夾權限：
+/// 把網頁、截圖、錄影、報告存成檔案要能寫入，上傳檔案到網站要能讀取。
+/// 參數名稱照 chrome-devtools-mcp 1.17.0；升級時要看有沒有新的路徑參數。
+fn file_need(name: &str, args: &Value) -> Option<Need> {
+    let tool = name.strip_prefix("mcp__chrome__")?;
+    let given = |k: &str| !matches!(&args[k], Value::Null) && args[k] != ""; // 空字串對它來說是不存檔
+    let (kind, scopes): (_, Vec<String>) = if tool == "upload_file" {
+        // 參數不是一般的字串清單時，看不出是哪些檔案，當作判斷不了。
+        let files = args["filePaths"].as_array().filter(|a| a.iter().all(|p| p.as_str().is_some_and(|p| p.starts_with('/'))));
+        ("fs_read", files.into_iter().flatten().filter_map(Value::as_str).map(fs_root).collect())
+    } else if given("filePath") {
+        ("fs_write", arg_paths(args, &["filePath"]).into_iter().map(fs_root).collect())
+    } else if given("outputDirPath") {
+        ("fs_write", arg_paths(args, &["outputDirPath"]).into_iter().map(resolve_path).collect())
+    } else {
+        return None;
+    };
+    Some(Need { kind, remember: !scopes.is_empty(), scopes })
+}
+
+/// 這個呼叫需要的所有權限，每一個都要有才不用問。
+fn needs(name: &str, args: &Value) -> Vec<Need> {
+    need(name, args).into_iter().chain(file_need(name, args)).collect()
+}
+
+/// 選「以後都允許」時要記下的權限。有一個判斷不了範圍就都不能記。
+fn grants(name: &str, args: &Value) -> Vec<(&'static str, String)> {
+    let needs = needs(name, args);
+    if needs.iter().any(|n| !n.remember) {
+        return Vec::new();
+    }
+    needs.into_iter().flat_map(|n| n.scopes.into_iter().map(move |s| (n.kind, s))).collect()
+}
+
 /// 要不要先問使用者。助理自己主動提出的動作（每日摘要後的建議）永遠先問，權限表蓋不過它。
 pub fn needs_approval(state: &AppState, name: &str, args: &Value, origin: Origin) -> bool {
     needs_approval_for(name, args, origin, &|kind, scope| is_allowed(&state.db, kind, scope))
 }
 
 fn needs_approval_for(name: &str, args: &Value, origin: Origin, allowed: &dyn Fn(&str, &str) -> bool) -> bool {
-    origin == Origin::Brief || need(name, args).is_some_and(|n| !covered(name, &n, allowed))
+    origin == Origin::Brief || needs(name, args).iter().any(|n| !covered(name, n, allowed))
 }
 
 /// 這次需要的權限是不是都已經允許了。
@@ -457,19 +491,20 @@ pub fn is_allowed(db: &db::Db, kind: &str, scope: &str) -> bool {
 
 /// 批准視窗要多顯示的東西：能不能選「以後都允許」（按鈕上的字、會記下哪些範圍），以及要特別提醒的事。
 pub fn approval_info(tool: &str, args: &Value, origin: &str) -> Value {
-    let n = need(tool, args).filter(|n| n.remember && origin != "brief");
-    let label = n.as_ref().map(|n| match n.kind {
+    let grants = if origin == "brief" { Vec::new() } else { grants(tool, args) };
+    // 同時要工具和資料夾兩種權限時，按鈕寫資料夾那個（排在後面）；會記下的全部另外列出來。
+    let label = grants.last().map(|(kind, _)| match *kind {
         "fs_read" => "以後都允許讀取這個資料夾",
         "fs_write" => "以後都允許寫入這個資料夾",
         "web" => "以後都允許這個網站",
         "google" => "以後都允許讀取",
         _ => "以後都允許這個動作",
     });
-    let overwrite = tool.ends_with("__write_file") && args["path"].as_str().is_some_and(|p| std::path::Path::new(p).exists());
+    let target = if tool.ends_with("__write_file") { &args["path"] } else { &args["filePath"] };
+    let overwrite = target.as_str().is_some_and(|p| std::path::Path::new(p).is_file());
     json!({
         "remember_label": label,
-        "remember_kind": n.as_ref().map(|n| n.kind),
-        "remember_scopes": n.map(|n| n.scopes).unwrap_or_default(),
+        "remember": grants.iter().map(|(kind, scope)| json!({"kind": kind, "scope": scope})).collect::<Vec<_>>(),
         "warning": overwrite.then_some("這個檔案已經存在，批准後會被整個蓋掉。"),
     })
 }
@@ -1143,6 +1178,7 @@ pub async fn decide(state: &AppState, id: i64, decision: &str) -> Result<Value, 
     let args: Value = serde_json::from_str(row["args"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
 
     let allow_always = decision == "approve_always";
+    let to_remember = grants(tool, &args); // 執行前先算好：執行會建出檔案和資料夾，要記的是使用者看到的那些
     let (status, mut result) = if decision == "reject" {
         ("rejected", String::new())
     } else {
@@ -1152,12 +1188,10 @@ pub async fn decide(state: &AppState, id: i64, decision: &str) -> Result<Value, 
         }
     };
     let mut remembered: Vec<String> = Vec::new();
-    if allow_always && status == "approved" && row["origin"] != "brief"
-        && let Some(n) = need(tool, &args).filter(|n| n.remember)
-    {
-        for scope in &n.scopes {
-            if allow(state, n.kind, scope).is_ok() {
-                remembered.push(scope.clone());
+    if allow_always && status == "approved" && row["origin"] != "brief" {
+        for (kind, scope) in to_remember {
+            if allow(state, kind, &scope).is_ok() {
+                remembered.push(scope);
             }
         }
         if !remembered.is_empty() {
@@ -1270,6 +1304,44 @@ mod tests {
             assert!(need(name, &args).is_some_and(|n| !n.remember), "{name}");
             assert!(needs_approval_for(name, &args, Origin::Chat, &|_, _| true), "{name}");
         }
+    }
+
+    #[test]
+    fn browser_tools_need_the_folder_too_when_they_touch_files() {
+        let page_only = |kind: &str, _: &str| kind == "tool";
+        let with = |k: &'static str, dir: &'static str| move |kind: &str, scope: &str| kind == "tool" || (kind == k && scope == dir);
+        let ask = |tool: &str, args: Value, ok: &dyn Fn(&str, &str) -> bool| needs_approval_for(&format!("mcp__chrome__{tool}"), &args, Origin::Chat, ok);
+        // 只讀網頁：照舊，工具允許過就不用問。
+        assert!(!ask("take_snapshot", json!({}), &page_only) && !ask("take_snapshot", json!({"filePath": ""}), &page_only));
+        // 存成檔案：還要那個資料夾的寫入權限，能讀不算。
+        for (tool, args) in [
+            ("take_snapshot", json!({"filePath": "/nx/out/a.txt"})),
+            ("take_screenshot", json!({"filePath": "/nx/other/../out/a.png"})),
+            ("screencast_start", json!({"filePath": "/nx/out/a.mp4"})),
+            ("lighthouse_audit", json!({"outputDirPath": "/nx/out"})),
+        ] {
+            assert!(ask(tool, args.clone(), &page_only) && ask(tool, args.clone(), &with("fs_read", "/nx/out")), "{tool}");
+            assert!(!ask(tool, args.clone(), &with("fs_write", "/nx/out")), "{tool}");
+            // 反過來，只有資料夾、沒有工具的允許也要問。
+            assert!(ask(tool, args, &|kind, _| kind == "fs_write"), "{tool}");
+        }
+        // 上傳：要能讀那些檔案所在的每一個資料夾。
+        let up = json!({"uid": "1", "filePaths": ["/nx/in/a", "/nx/secret/b"]});
+        assert!(ask("upload_file", up.clone(), &with("fs_read", "/nx/in")) && !ask("upload_file", up, &|_, _| true));
+        // 判斷不了是哪裡：每次都問，也不能記。
+        for (tool, args) in [
+            ("take_snapshot", json!({"filePath": "a.txt"})),
+            ("take_snapshot", json!({"filePath": "~/a.txt"})),
+            ("take_snapshot", json!({"filePath": ["/nx/out/a"]})),
+            ("upload_file", json!({"filePaths": ["/nx/in/a", "b"]})),
+            ("upload_file", json!({"filePaths": "/nx/in/a"})),
+        ] {
+            assert!(ask(tool, args.clone(), &|_, _| true) && grants(&format!("mcp__chrome__{tool}"), &args).is_empty(), "{tool} {args}");
+        }
+        assert_eq!(
+            grants("mcp__chrome__take_snapshot", &json!({"filePath": "/nx/out/a.txt"})),
+            vec![("tool", "mcp__chrome__take_snapshot".to_string()), ("fs_write", "/nx/out".to_string())]
+        );
     }
 
     #[cfg(unix)]
