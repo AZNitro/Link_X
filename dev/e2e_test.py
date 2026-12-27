@@ -212,6 +212,16 @@ mine = [x["event"].get("summary", "") for x in thread(conv) if x["role"] == "eve
 other = [x["event"].get("summary", "") for x in thread(1) if x["role"] == "event"]
 check("事件：只出現在自己的對話", any("混合" in x for x in mine) and not any("混合" in x for x in other), (mine, other))
 
+def answering(c): return j("GET", f"/api/thread?conversation_id={c}&limit=1")[1]["answering"]
+ev = chat("慢慢把這個存成筆記", conv)
+ap = [e["approval_id"] for e in ev if e["type"] == "approval"][0]
+check("思考中：停下來等批准時不算在回答", not answering(conv))
+j("POST", f"/api/approvals/{ap}/approve"); time.sleep(1)
+check("思考中：批准後接著回答時看得到，別的對話不受影響", answering(conv) and not answering(1))
+wait_reply(conv, 2); time.sleep(0.3)
+check("思考中：答完就清掉", not answering(conv))
+j("DELETE", f"/api/conversations/{conv}"); conv = j("POST", "/api/conversations")[1]["id"]; chat("哈囉", conv)
+
 ev = chat("存兩份", conv)
 ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
 check("多筆：兩個請求都送出", len(ap) == 2, ev)

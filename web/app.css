@@ -207,7 +207,7 @@ label { display: block; font-size: .8125rem; color: var(--muted); margin: .9rem 
 
 /* ── 對話串 ── */
 .thread { flex: 1; overflow-y: auto; padding: 1rem 1rem 1.25rem; }
-#thread-items, #thread-live, .load-older { max-width: 46rem; margin-inline: auto; }
+#thread-items, #thread-live, .thread-col, .load-older { max-width: 46rem; margin-inline: auto; }
 .load-older { display: block; }
 .day {
   width: fit-content; margin: 1.4rem auto .8rem; padding: .15rem .8rem; border-radius: 999px;
@@ -235,10 +235,18 @@ label { display: block; font-size: .8125rem; color: var(--muted); margin: .9rem 
   background: var(--inset); border-radius: 10px; border-left: 3px solid var(--accent);
 }
 .note .acts { display: flex; gap: .4rem; margin-left: auto; }
-.thinking { color: var(--muted); font-size: .875rem; margin: .9rem 0; }
-.thinking::after { content: "…"; animation: blink 1.2s steps(3, end) infinite; }
-@keyframes blink { 0% { opacity: .2; } 100% { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .thinking::after { animation: none; } }
+.thinking {
+  display: flex; align-items: center; gap: .35rem; width: fit-content; margin: .7rem 0; padding: .7rem 1rem;
+  border-radius: 4px 16px 16px 16px; background: var(--inset); color: var(--muted); font-size: .875rem;
+}
+.thinking i { width: .5rem; height: .5rem; border-radius: 50%; background: var(--teal); animation: bounce 1.2s ease-in-out infinite; }
+.thinking i:nth-child(2) { animation-delay: .15s; }
+.thinking i:nth-child(3) { animation-delay: .3s; }
+.thinking span { margin-left: .35rem; }
+@keyframes bounce { 0%, 60%, 100% { transform: none; opacity: .45; } 30% { transform: translateY(-.35rem); opacity: 1; } }
+@keyframes fade { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+/* 使用者要求少一點動態：不跳，只慢慢變亮變暗，還是看得出來在跑 */
+@media (prefers-reduced-motion: reduce) { .thinking i { animation: fade 2s ease-in-out infinite; } }
 .error-line { color: var(--red); margin: .9rem 0; }
 .empty { color: var(--muted); padding: 1.25rem 0; max-width: 30rem; font-size: .9375rem; }
 .empty strong { color: var(--ink); display: block; font-weight: 700; font-size: 1.0625rem; margin-bottom: .3rem; }

@@ -136,7 +136,7 @@ const S = {
   info: null, items: [], more: false,
   approvals: [], permissions: [], tasks: [], reminders: [], goals: [], feed: [], memories: [], patrol: { items: [] }, skills: [], google: null, mcp: { items: [], editable: false },
   conversations: [], convId: Number(store.get('conv', '1')) || 1,
-  streaming: false, pendingUser: null, liveText: '', thinking: false, error: null,
+  streaming: false, answering: false, pendingUser: null, liveText: '', thinking: false, error: null,
   openTasks: new Set(),
 };
 
@@ -208,6 +208,7 @@ function showApproval(id) {
 }
 const decide = (id, decision) => act(async () => {
   for (const b of $('approval-acts').querySelectorAll('button')) b.disabled = true;
+  if (decision !== 'reject') $('approval-title-text').textContent = '執行中'; // 開網頁這類動作要等幾秒
   try {
     const r = await api('POST', `/api/approvals/${id}/${decision}`);
     if (r.status === 'failed') toast(`批准了，但沒做成：${r.result}`);
@@ -291,16 +292,21 @@ function renderLive() {
   box.replaceChildren();
   if (S.pendingUser) box.append(el('div', { class: 'msg msg-user msg-pending' }, el('div', { text: S.pendingUser })));
   if (S.liveText) box.append(el('div', { class: 'msg msg-assistant md', html: md(S.liveText) }));
-  else if (S.streaming) box.append(el('div', { class: 'thinking', text: S.thinking ? '思考中' : '等模型回應' }));
   if (S.error) box.append(el('div', { class: 'error-line', role: 'alert', text: S.error }));
+  // 固定的元素，只切換顯示：每次重畫都重建的話，動畫會一直從頭開始
+  $('thinking').hidden = !(S.streaming || S.answering);
+  const label = S.streaming && !S.thinking && !S.liveText ? '等模型回應' : '思考中';
+  if ($('thinking-text').textContent !== label) $('thinking-text').textContent = label;
   if (pinned) scrollBottom();
 }
 
 async function loadThread() {
   const limit = Math.min(300, Math.max(80, S.items.length + 10));
+  const n = loadThread.n = (loadThread.n || 0) + 1;
   const r = await api('GET', `/api/thread?conversation_id=${S.convId}&limit=${limit}`);
-  S.items = r.items; S.more = r.more;
-  renderThread();
+  if (n !== loadThread.n) return; // 有更新的一次在路上，舊的回應不能蓋過它（否則「思考中」會卡住）
+  S.items = r.items; S.more = r.more; S.answering = r.answering;
+  renderThread(); renderLive();
 }
 async function loadOlder() {
   if (!S.items.length) return;

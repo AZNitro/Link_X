@@ -345,7 +345,7 @@ async fn thread(State(state): St, Query(q): Query<std::collections::HashMap<Stri
             r["content"] = json!("");
         }
     }
-    Ok(Json(json!({"items": rows, "more": rows.len() as i64 == limit})))
+    Ok(Json(json!({"items": rows, "more": rows.len() as i64 == limit, "answering": state.answering.load(std::sync::atomic::Ordering::SeqCst) == conv})))
 }
 
 async fn chat(State(state): St, Json(body): Json<Value>) -> Result<Response, ApiError> {

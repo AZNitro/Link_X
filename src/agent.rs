@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use chrono::Local;
 use rusqlite::params;
@@ -331,6 +332,24 @@ fn plain_preview(md: &str, max: usize) -> String {
     if out.chars().count() > max { format!("{cut}…") } else { cut }
 }
 
+/// 標記「這個對話正在回答」，不管怎麼結束（答完、出錯、停下來等批准）都會自己清掉。
+struct Answering<'a>(&'a AppState);
+
+impl<'a> Answering<'a> {
+    fn start(state: &'a AppState, conversation_id: i64) -> Self {
+        state.answering.store(conversation_id, Ordering::SeqCst);
+        state.notify(json!({"type": "thread"}));
+        Self(state)
+    }
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.answering.store(0, Ordering::SeqCst);
+        self.0.notify(json!({"type": "thread"}));
+    }
+}
+
 /// 處理使用者送來的一句話。進度用 `tx` 串流回前端；即使前端斷線也會跑完並存檔。
 pub async fn run_chat(state: Arc<AppState>, conversation_id: i64, text: String, tx: UnboundedSender<Value>) {
     let _guard = state.chat_lock.lock().await;
@@ -500,6 +519,7 @@ async fn summarize(state: &AppState, conversation_id: i64) -> Result<(), String>
 /// 需要批准的工具只送出請求；這一輪的其他工具照常執行，然後停下來等，
 /// 全部決定後由 `resume_after_decision` 接續。
 async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedSender<Value>) -> Result<(), String> {
+    let _answering = Answering::start(state, conversation_id);
     let tool_specs = tools::specs(state, &[]);
     let model = state.model();
     let effort = state.reasoning_effort();

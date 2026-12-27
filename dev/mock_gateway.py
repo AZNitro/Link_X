@@ -95,6 +95,7 @@ def decide(body):
         for m in reversed(msgs):
             if m["role"] != "tool": break
             results.insert(0, m.get("content") or "")
+        if "慢慢" in asked: time.sleep(3)  # 讓測試看得到「思考中」
         return {"text": "好了。" + "｜".join(results)}
     if "濃縮成摘要" in system:
         return {"text": "（測試摘要）使用者傳過很長的訊息。"}

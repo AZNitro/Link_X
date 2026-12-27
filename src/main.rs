@@ -45,6 +45,9 @@ pub struct AppState {
     pub events: broadcast::Sender<String>,
     /// 對話一次只跑一輪，避免兩個分頁同時送出時歷史交錯。
     pub chat_lock: tokio::sync::Mutex<()>,
+    /// 正在回答的對話編號，0 是沒有。前端靠它顯示「思考中」（批准之後的接續沒有串流可看）。
+    /// 有 `chat_lock` 擋著，同時最多一個。
+    pub answering: std::sync::atomic::AtomicI64,
     /// 還沒結束的背景任務（編號和中止把手），取消時用來真的停下它。停下來等批准的也在裡面。
     pub running_tasks: std::sync::Mutex<std::collections::HashMap<i64, tokio::task::AbortHandle>>,
     /// 正在產生摘要的對話，避免同一個對話同時摘要兩次。
@@ -181,6 +184,7 @@ async fn main() {
         google,
         events,
         chat_lock: tokio::sync::Mutex::new(()),
+        answering: Default::default(),
         running_tasks: Default::default(),
         summarizing: Default::default(),
     });
