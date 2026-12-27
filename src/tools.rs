@@ -1105,13 +1105,17 @@ pub async fn execute_async(state: &AppState, name: &str, args: &Value, conversat
         "read_pdf" => builtin::read_pdf(&text(args, "path"), int(args, "first_page"), int(args, "last_page")).await,
         "web_fetch" => builtin::web_fetch(&text(args, "url"), state.cfg.fetch_private).await,
         // 使用者按了「處理好了」才會走到這裡：直接把現在的網頁交給模型。
-        "hand_over" => state.mcp.call("mcp__chrome__take_snapshot", &json!({})).await.map(|page| format!("使用者處理好了。現在的網頁：\n{page}")),
+        "hand_over" => state.mcp.call("mcp__chrome__take_snapshot", &json!({})).await.map(|page| format!("使用者處理好了。現在的網頁：\n{}", crate::page::compact(page))),
         _ if name.starts_with("mcp__chrome__") => {
             // 交給使用者的時候就是他的：別的對話或巡視不能同時把網頁換掉。沒人理的 30 分鐘後不算。
             if state.db.count("SELECT COUNT(*) FROM approvals WHERE tool='hand_over' AND status='pending' AND created_at>?1", [db::now() - HAND_OVER_SECS as i64])? > 0 {
                 return Err("瀏覽器現在交給使用者了，要等他處理好（「等你決定」裡有一筆接手瀏覽器）。".into());
             }
-            state.mcp.call(name, args).await.map(|page| if looks_like_human_check(&page) { format!("{HUMAN_CHECK_HINT}\n\n{page}") } else { page })
+            state.mcp.call(name, args).await.map(|page| {
+                let hint = looks_like_human_check(&page);
+                let page = if args["verbose"] == true { page } else { crate::page::compact(page) };
+                if hint { format!("{HUMAN_CHECK_HINT}\n\n{page}") } else { page }
+            })
         }
         _ => state.mcp.call(name, args).await,
     };

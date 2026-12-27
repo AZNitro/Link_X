@@ -8,6 +8,7 @@ mod db;
 mod google;
 mod llm;
 mod mcp;
+mod page;
 mod push;
 mod sched;
 mod tools;
