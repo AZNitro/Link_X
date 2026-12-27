@@ -1028,13 +1028,22 @@ pub fn execute(state: &AppState, name: &str, args: &Value) -> Result<String, Str
 }
 
 /// 檔案、網頁、MCP 工具輸出的上限（字元）。超過就截斷，免得一個大檔案塞滿模型的上下文和資料庫。
-const MAX_TOOL_OUTPUT: usize = 20_000;
+const MAX_TOOL_OUTPUT: usize = 30_000;
+/// 太長時留給結尾的字數。網頁的翻頁按鈕、命令的錯誤訊息都在最後面，只留開頭會看不到。
+const TOOL_OUTPUT_TAIL: usize = 8_000;
 
 fn clip(s: String) -> String {
-    match s.char_indices().nth(MAX_TOOL_OUTPUT) {
-        Some((cut, _)) => format!("{}\n…（內容太長，只保留前 {MAX_TOOL_OUTPUT} 字，全部共 {} 字）", &s[..cut], s.chars().count()),
-        None => s,
+    let total = s.chars().count();
+    if total <= MAX_TOOL_OUTPUT {
+        return s;
     }
+    let at = |n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    format!(
+        "{}\n…（內容太長，中間省略 {} 字，全部共 {total} 字）…\n{}",
+        &s[..at(MAX_TOOL_OUTPUT - TOOL_OUTPUT_TAIL)],
+        total - MAX_TOOL_OUTPUT,
+        &s[at(total - TOOL_OUTPUT_TAIL)..]
+    )
 }
 
 /// 執行工具；MCP 工具走非同步呼叫，內建工具走同步的 `execute`。
@@ -1436,8 +1445,10 @@ mod tests {
     #[test]
     fn clips_long_tool_output() {
         assert_eq!(clip("短的".into()), "短的");
-        let long = clip("字".repeat(MAX_TOOL_OUTPUT + 5));
-        assert!(long.starts_with(&"字".repeat(MAX_TOOL_OUTPUT)) && !long.starts_with(&"字".repeat(MAX_TOOL_OUTPUT + 1)));
-        assert!(long.contains(&format!("共 {} 字", MAX_TOOL_OUTPUT + 5)));
+        assert_eq!(clip("字".repeat(MAX_TOOL_OUTPUT)), "字".repeat(MAX_TOOL_OUTPUT));
+        let long = clip(format!("頭{}尾", "字".repeat(MAX_TOOL_OUTPUT + 3)));
+        assert!(long.starts_with('頭') && long.ends_with('尾'));
+        assert!(long.contains(&format!("省略 5 字，全部共 {} 字", MAX_TOOL_OUTPUT + 5)));
+        assert_eq!(long.matches('字').count(), MAX_TOOL_OUTPUT - 2 + 2); // 留下的字，加上說明裡的兩個「字」
     }
 }
