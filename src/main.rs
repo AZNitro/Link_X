@@ -8,6 +8,7 @@ mod db;
 mod google;
 mod llm;
 mod mcp;
+mod push;
 mod sched;
 mod tools;
 mod web;
@@ -31,6 +32,10 @@ pub struct Config {
     pub fetch_private: bool,
     /// 自己架的 SearXNG 網址。沒設就沒有上網搜尋。
     pub search_url: Option<String>,
+    /// 手機通知送到哪個 ntfy 伺服器。
+    pub ntfy_url: String,
+    /// 等批准的事放多久沒人理，才通知手機（秒）。
+    pub push_wait_secs: i64,
 }
 
 pub struct AppState {
@@ -45,6 +50,9 @@ pub struct AppState {
     pub events: broadcast::Sender<String>,
     /// 對話一次只跑一輪，避免兩個分頁同時送出時歷史交錯。
     pub chat_lock: tokio::sync::Mutex<()>,
+    /// 正在回答的對話編號，0 是沒有。前端靠它顯示「思考中」（批准之後的接續沒有串流可看）。
+    /// 有 `chat_lock` 擋著，同時最多一個。
+    pub answering: std::sync::atomic::AtomicI64,
     /// 還沒結束的背景任務（編號和中止把手），取消時用來真的停下它。停下來等批准的也在裡面。
     pub running_tasks: std::sync::Mutex<std::collections::HashMap<i64, tokio::task::AbortHandle>>,
     /// 正在產生摘要的對話，避免同一個對話同時摘要兩次。
@@ -94,6 +102,7 @@ impl AppState {
         ) {
             eprintln!("寫入動態失敗：{e}");
         }
+        push::queue(self, title);
         self.notify(json!({"type": "feed", "kind": kind, "title": title}));
     }
 }
@@ -174,6 +183,8 @@ async fn main() {
             data_dir,
             fetch_private: env("LINK_X_FETCH_PRIVATE").is_some_and(|v| v == "1"),
             search_url: env("LINK_X_SEARCH_URL"),
+            ntfy_url: env("LINK_X_NTFY_URL").unwrap_or_else(|| "https://ntfy.sh".into()),
+            push_wait_secs: env("LINK_X_PUSH_WAIT_SECS").and_then(|v| v.parse().ok()).unwrap_or(60),
         },
         db,
         llm: llm::Llm::new(base.clone(), key, stream, concurrency),
@@ -181,6 +192,7 @@ async fn main() {
         google,
         events,
         chat_lock: tokio::sync::Mutex::new(()),
+        answering: Default::default(),
         running_tasks: Default::default(),
         summarizing: Default::default(),
     });

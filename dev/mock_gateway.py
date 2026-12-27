@@ -6,7 +6,7 @@ import base64, hashlib, json, sys, time, datetime, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = "sk-test"
-state = {"429": 0, "requests": [], "page": "第一版公告"}
+state = {"429": 0, "requests": [], "page": "第一版公告", "pushed": []}
 
 def tool_call(name, args):
     return {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
@@ -67,7 +67,8 @@ def google_post(path, f):
     return 200, {"access_token": access, "expires_in": 3600}
 
 def decide(body):
-    msgs = body["messages"]
+    # 結尾附的時間和狀態不是使用者說的，先拿掉再看他說什麼
+    msgs = [{**m, "content": (m.get("content") or "").split("\n\n[系統附註：")[0]} for m in body["messages"]]
     tools = [t["function"]["name"] for t in body.get("tools", [])]
     last = msgs[-1]
     system = msgs[0]["content"] if msgs[0]["role"] == "system" else ""
@@ -95,6 +96,7 @@ def decide(body):
         for m in reversed(msgs):
             if m["role"] != "tool": break
             results.insert(0, m.get("content") or "")
+        if "慢慢" in asked: time.sleep(3)  # 讓測試看得到「思考中」
         return {"text": "好了。" + "｜".join(results)}
     if "濃縮成摘要" in system:
         return {"text": "（測試摘要）使用者傳過很長的訊息。"}
@@ -215,6 +217,8 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/set-news?"):  # 測試用：改掉 /news 的內容
             state["page"] = urllib.parse.unquote(self.path.split("?", 1)[1])
             return self._json(200, {})
+        if self.path == "/ntfy-sent":
+            return self._json(200, state["pushed"])
         if self.path == "/news":
             data = ("公告欄\n" + state["page"]).encode()
             self.send_response(200)
@@ -254,6 +258,9 @@ class H(BaseHTTPRequestHandler):
         raw = self.rfile.read(n)
         if self.path.startswith("/google/"):
             return self._json(*google_post(self.path, dict(urllib.parse.parse_qsl(raw.decode()))))
+        if self.path == "/ntfy":  # 假的 ntfy：LINK_X_NTFY_URL=http://127.0.0.1:<埠>/ntfy
+            state["pushed"].append(json.loads(raw))
+            return self._json(200, {})
         if not self._auth(): return
         if self.path == "/v1/audio/transcriptions":
             ok = b'name="model"' in raw and b'name="file"' in raw

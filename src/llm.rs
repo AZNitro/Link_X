@@ -1,6 +1,6 @@
 //! 跟 OpenAI 相容閘道（LiteLLM）講話：串流對話、工具呼叫、模型清單、語音辨識。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::StatusCode;
@@ -82,6 +82,9 @@ impl Llm {
         let _permit = self.sem.acquire().await.map_err(|_| "LLM 佇列已關閉".to_string())?;
 
         let mut body = json!({ "model": opts.model, "messages": messages, "stream": self.stream });
+        if self.stream {
+            body["stream_options"] = json!({ "include_usage": true }); // 最後多送一塊用量，記錄速度用
+        }
         if let Some(t) = tools {
             body["tools"] = t.clone();
         }
@@ -89,6 +92,9 @@ impl Llm {
             body["reasoning_effort"] = json!(e);
         }
         let url = format!("{}/chat/completions", self.base);
+        let started = Instant::now();
+        let mut first: Option<Duration> = None;
+        let mut usage = Value::Null;
 
         let mut attempt = 0u64;
         let resp = loop {
@@ -115,6 +121,7 @@ impl Llm {
 
         if !self.stream {
             let v: Value = resp.json().await.map_err(|e| format!("閘道回應不是 JSON：{e}"))?;
+            usage = v["usage"].clone();
             absorb(&v["choices"][0]["message"], &mut reply, &mut calls, &mut thinking_sent, &mut on);
         } else {
             let mut buf: Vec<u8> = Vec::new();
@@ -136,12 +143,31 @@ impl Llm {
                         let msg = err["message"].as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
                         return Err(format!("閘道在串流中回報錯誤：{msg}").into());
                     }
+                    if v["usage"].is_object() {
+                        usage = v["usage"].clone();
+                    }
                     let choice = &v["choices"][0];
+                    if first.is_none() && ["content", "reasoning_content", "reasoning", "tool_calls"].iter().any(|k| !matches!(&choice["delta"][k], Value::Null) && choice["delta"][k] != "") {
+                        first = Some(started.elapsed());
+                    }
                     let delta = if choice["delta"].is_object() { &choice["delta"] } else { &choice["message"] };
                     absorb(delta, &mut reply, &mut calls, &mut thinking_sent, &mut on);
                 }
             }
         }
+
+        // 每次呼叫記一行速度，不記內容。「快取」是閘道說它重用了多少輸入；沒回報就是 ?。
+        let n = |v: &Value| v.as_u64().map_or("?".to_string(), |n| n.to_string());
+        eprintln!(
+            "LLM {} 訊息{} 輸入{} 快取{} 輸出{} 第一個字{:.2}秒 全部{:.2}秒",
+            opts.model,
+            messages.len(),
+            n(&usage["prompt_tokens"]),
+            n(&usage["prompt_tokens_details"]["cached_tokens"]),
+            n(&usage["completion_tokens"]),
+            first.unwrap_or_else(|| started.elapsed()).as_secs_f64(),
+            started.elapsed().as_secs_f64(),
+        );
 
         // 閘道沒給 id 時自己編；帶上時間，同一個對話裡前後幾輪才不會撞號。
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);

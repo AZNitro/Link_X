@@ -136,7 +136,7 @@ const S = {
   info: null, items: [], more: false,
   approvals: [], permissions: [], tasks: [], reminders: [], goals: [], feed: [], memories: [], patrol: { items: [] }, skills: [], google: null, mcp: { items: [], editable: false },
   conversations: [], convId: Number(store.get('conv', '1')) || 1,
-  streaming: false, pendingUser: null, liveText: '', thinking: false, error: null,
+  streaming: false, answering: false, pendingUser: null, liveText: '', thinking: false, error: null,
   openTasks: new Set(),
 };
 
@@ -208,6 +208,7 @@ function showApproval(id) {
 }
 const decide = (id, decision) => act(async () => {
   for (const b of $('approval-acts').querySelectorAll('button')) b.disabled = true;
+  if (decision !== 'reject') $('approval-title-text').textContent = '執行中'; // 開網頁這類動作要等幾秒
   try {
     const r = await api('POST', `/api/approvals/${id}/${decision}`);
     if (r.status === 'failed') toast(`批准了，但沒做成：${r.result}`);
@@ -291,16 +292,21 @@ function renderLive() {
   box.replaceChildren();
   if (S.pendingUser) box.append(el('div', { class: 'msg msg-user msg-pending' }, el('div', { text: S.pendingUser })));
   if (S.liveText) box.append(el('div', { class: 'msg msg-assistant md', html: md(S.liveText) }));
-  else if (S.streaming) box.append(el('div', { class: 'thinking', text: S.thinking ? '思考中' : '等模型回應' }));
   if (S.error) box.append(el('div', { class: 'error-line', role: 'alert', text: S.error }));
+  // 固定的元素，只切換顯示：每次重畫都重建的話，動畫會一直從頭開始
+  $('thinking').hidden = !(S.streaming || S.answering);
+  const label = S.streaming && !S.thinking && !S.liveText ? '等模型回應' : '思考中';
+  if ($('thinking-text').textContent !== label) $('thinking-text').textContent = label;
   if (pinned) scrollBottom();
 }
 
 async function loadThread() {
   const limit = Math.min(300, Math.max(80, S.items.length + 10));
+  const n = loadThread.n = (loadThread.n || 0) + 1;
   const r = await api('GET', `/api/thread?conversation_id=${S.convId}&limit=${limit}`);
-  S.items = r.items; S.more = r.more;
-  renderThread();
+  if (n !== loadThread.n) return; // 有更新的一次在路上，舊的回應不能蓋過它（否則「思考中」會卡住）
+  S.items = r.items; S.more = r.more; S.answering = r.answering;
+  renderThread(); renderLive();
 }
 async function loadOlder() {
   if (!S.items.length) return;
@@ -603,6 +609,31 @@ function renderSkills() {
       smallBtn('刪除', () => { if (confirm(`刪除做法「${s.name}」？`)) act(async () => { await api('DELETE', `/api/skills/${s.id}`); await loadSkills(); }); }, 'quiet')),
     el('div', { class: 'row-body', text: s.when_to_use }))));
 }
+// ── 手機通知（ntfy）──
+function renderPush() {
+  const { topic, server } = S.info.push;
+  const host = new URL(server).host;
+  $('push-server').textContent = host;
+  const set = (action, done) => async () => {
+    $('push-error').textContent = '';
+    try { S.info = await api('POST', `/api/push/${action}`); renderPush(); if (done) toast(done); } catch (e) { $('push-error').textContent = e.message; }
+  };
+  if (!topic) { $('push-box').replaceChildren(el('div', { class: 'row-acts' }, smallBtn('開啟手機通知', set('on'), true))); return; }
+  const link = (text, href) => el('a', { text, href, target: '_blank', rel: 'noreferrer' });
+  $('push-box').replaceChildren(
+    el('ol', { class: 'steps' },
+      el('li', {}, '手機安裝 ntfy：', link('iPhone', 'https://apps.apple.com/app/ntfy/id1625396347'), '、', link('Android', 'https://play.google.com/store/apps/details?id=io.heckel.ntfy')),
+      el('li', {}, '在 ntfy 按「＋」，貼上這個主題（知道它的人就看得到通知，不要給別人）：', el('code', { class: 'topic', text: topic })),
+      el('li', {}, '回來按「傳一則測試」')),
+    el('div', { class: 'row-acts' },
+      smallBtn('傳一則測試', set('test', '已送出，看一下手機'), true),
+      smallBtn('複製主題', async () => {
+        try { await navigator.clipboard.writeText(topic); toast('已複製'); } catch { getSelection().selectAllChildren($('push-box').querySelector('.topic')); toast('這裡不能自動複製，已幫你選取，請手動複製'); }
+      }),
+      ...(/Android/.test(navigator.userAgent) ? [el('a', { class: 'btn btn-small link-btn', text: '在 ntfy 開啟', href: `ntfy://${host}/${topic}` })] : []),
+      smallBtn('關閉', set('off', '手機通知已關閉'), 'quiet')));
+}
+
 const loadGoogle = async () => { S.google = await api('GET', '/api/google'); renderGoogle(); };
 function renderGoogle() {
   const g = S.google;
@@ -741,6 +772,8 @@ async function openSettings() {
   $('set-notify').hidden = !window.Notification || Notification.permission === 'granted';
   const sel = $('set-model');
   sel.replaceChildren(el('option', { value: S.info.model, text: S.info.model }));
+  $('push-error').textContent = '';
+  renderPush();
   dlg.showModal();
   act(loadGoogle); // 授權可能在 Google 那邊被撤銷了，打開時重新看一次
   try {

@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::AppState;
 use crate::agent;
 use crate::db;
+use crate::push;
 use crate::tools;
 
 pub async fn run(state: Arc<AppState>) {
@@ -21,6 +22,7 @@ pub async fn run(state: Arc<AppState>) {
         maybe_brief(&state);
         maybe_patrol(&state);
         start_next_task(&state);
+        push::waiting_approvals(&state);
     }
 }
 
