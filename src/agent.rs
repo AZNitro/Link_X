@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::AppState;
 use crate::db;
-use crate::llm::{ChatOpts, Chunk, LlmError};
+use crate::llm::{ChatOpts, Chunk, LlmError, ToolCall};
 use crate::mail::MAIL_MODEL;
 use crate::tools::{self, Caller, Origin};
 
@@ -19,6 +19,8 @@ use crate::tools::{self, Caller, Origin};
 const MAX_ROUNDS: usize = 12;
 /// 背景任務一次最多連續呼叫幾次模型。查資料比聊天需要更多步。
 const MAX_TASK_ROUNDS: usize = 12;
+/// 互不影響的查詢最多幾個同時跑。
+const LOOKUPS_AT_ONCE: usize = 4;
 /// 同一個呼叫拿到同樣結果，第幾次開始提醒模型別再做了。
 const REPEAT_WARN_AT: usize = 3;
 /// 背景任務等使用者批准，最多等多久（秒）。
@@ -320,6 +322,30 @@ impl Repeats {
         }
         format!("{result}\n\n（同樣的呼叫已經做了 {} 次，結果都一樣。不要再做一次：換別的方法，或用手上的資料直接回答。）", seen.1)
     }
+}
+
+/// 一起執行累積的呼叫，結果照原本的順序還回來。
+async fn run_batch(state: &AppState, batch: &[(&ToolCall, Value)], caller: Caller) -> Vec<Result<String, String>> {
+    let mut out = Vec::new();
+    for group in batch.chunks(LOOKUPS_AT_ONCE) {
+        let mut jobs = Vec::new();
+        for (call, args) in group {
+            jobs.push(tools::execute_async(state, &call.name, args, caller));
+        }
+        out.extend(futures_util::future::join_all(jobs).await);
+    }
+    out
+}
+
+async fn finish_batch<'a>(state: &AppState, batch: &mut Vec<(&'a ToolCall, Value)>, done: &mut Vec<(&'a ToolCall, Value, Result<String, String>)>, caller: Caller) {
+    let results = run_batch(state, batch, caller).await;
+    done.extend(batch.drain(..).zip(results).map(|((call, args), res)| (call, args, res)));
+}
+
+/// 這個呼叫要不要先問。前面有讀信的查詢還在排隊一起跑時，就當作已經看過信。
+fn must_ask(state: &AppState, call: &ToolCall, args: &Value, origin: Origin, caller: Caller, batch: &[(&ToolCall, Value)]) -> bool {
+    let mail = batch.iter().any(|(c, _)| tools::reads_mail(&c.name)) || caller.seen_mail(state);
+    tools::needs_approval(state, &call.name, args, origin, mail)
 }
 
 /// 工具次數用完了：不要把前面查到的丟掉，請模型用手上的資料寫出結果。
@@ -653,12 +679,29 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
         let _ = tx.send(json!({"type": "round"}));
 
         let mut waiting = false;
+        // 互不影響的查詢先累積起來一起跑，其他的照順序一個一個來。結果一律照原本的順序存。
+        let mut batch: Vec<(&ToolCall, Value)> = Vec::new();
+        let finish = async |batch: &mut Vec<(&ToolCall, Value)>, repeats: &mut Repeats| -> Result<(), String> {
+            let results = run_batch(state, batch, caller).await;
+            for ((call, args), res) in batch.drain(..).zip(results) {
+                let ev = json!({"type": "tool", "ok": res.is_ok(), "summary": tools::summary(&call.name, &args), "detail": res.clone().err()});
+                state.thread_event(Some(conversation_id), ev.clone());
+                let _ = tx.send(ev);
+                save_tool_result(&call.id, &repeats.note(&call.name, &args, res.unwrap_or_else(|e| format!("失敗：{e}"))))?;
+            }
+            Ok(())
+        };
         for call in &reply.tool_calls {
+            let lookup = tools::is_lookup(&call.name);
+            if !lookup {
+                finish(&mut batch, &mut repeats).await?;
+            }
             let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
                 save_tool_result(&call.id, "失敗：工具參數不是合法的 JSON")?;
                 continue;
             };
-            if tools::needs_approval(state, &call.name, &args, Origin::Chat, caller.seen_mail(state)) {
+            if must_ask(state, call, &args, Origin::Chat, caller, &batch) {
+                finish(&mut batch, &mut repeats).await?;
                 // 需要批准：只送出請求。不要寫假的 tool 結果，否則模型會以為沒執行、又重送一筆。
                 let asked = tools::ChatCall { conversation_id, message_id, tool_call_id: &call.id };
                 match tools::request_approval(state, &call.name, &args, Origin::Chat, Some(asked), None).await {
@@ -672,13 +715,12 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
                 }
                 continue;
             }
-            let sum = tools::summary(&call.name, &args);
-            let res = tools::execute_async(state, &call.name, &args, caller).await;
-            let ev = json!({"type": "tool", "ok": res.is_ok(), "summary": sum, "detail": res.clone().err()});
-            state.thread_event(Some(conversation_id), ev.clone());
-            let _ = tx.send(ev);
-            save_tool_result(&call.id, &repeats.note(&call.name, &args, res.unwrap_or_else(|e| format!("失敗：{e}"))))?;
+            batch.push((call, args));
+            if !lookup {
+                finish(&mut batch, &mut repeats).await?;
+            }
         }
+        finish(&mut batch, &mut repeats).await?;
         if waiting {
             return Ok(());
         }
@@ -945,34 +987,52 @@ async fn task_rounds(state: &AppState, id: i64, role: &str, request: String, mut
             .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}))
             .collect();
         msgs.push(json!({"role": "assistant", "content": reply.content.trim(), "tool_calls": calls}));
+        // 跟對話一樣：互不影響的查詢一起跑，其他的照順序。
+        let mut batch: Vec<(&ToolCall, Value)> = Vec::new();
+        let mut done: Vec<(&ToolCall, Value, Result<String, String>)> = Vec::new();
         for call in &reply.tool_calls {
-            let parsed = serde_json::from_str::<Value>(&call.arguments);
-            let args_seen = parsed.as_ref().cloned().unwrap_or(Value::Null);
-            let (what, out) = match parsed {
-                Err(_) => (call.name.clone(), Err("工具參數不是合法的 JSON".to_string())),
-                // 只執行有提供給任務的工具；模型自己叫別的（例如設提醒）不做。
-                Ok(_) if !offered.contains(&call.name.as_str()) => (call.name.clone(), Err("背景任務不能用這個工具".to_string())),
-                Ok(args) => {
-                    let out = if tools::needs_approval(state, &call.name, &args, Origin::Task, caller.seen_mail(state)) {
-                        match tools::request_approval(state, &call.name, &args, Origin::Task, None, Some(id)).await {
-                            Ok((approval, _)) => wait_for_decision(state, approval).await,
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        tools::execute_async(state, &call.name, &args, caller).await
-                    };
-                    (tools::summary(&call.name, &args), out)
+            let lookup = tools::is_lookup(&call.name);
+            if !lookup {
+                finish_batch(state, &mut batch, &mut done, caller).await;
+            }
+            let args = match serde_json::from_str::<Value>(&call.arguments) {
+                Err(_) => {
+                    done.push((call, Value::Null, Err("工具參數不是合法的 JSON".into())));
+                    continue;
                 }
+                // 只執行有提供給任務的工具；模型自己叫別的（例如設提醒）不做。
+                Ok(_) if !offered.contains(&call.name.as_str()) => {
+                    done.push((call, Value::Null, Err("背景任務不能用這個工具".into())));
+                    continue;
+                }
+                Ok(args) => args,
             };
+            if must_ask(state, call, &args, Origin::Task, caller, &batch) {
+                finish_batch(state, &mut batch, &mut done, caller).await;
+                let out = match tools::request_approval(state, &call.name, &args, Origin::Task, None, Some(id)).await {
+                    Ok((approval, _)) => wait_for_decision(state, approval).await,
+                    Err(e) => Err(e),
+                };
+                done.push((call, args, out));
+                continue;
+            }
+            batch.push((call, args));
+            if !lookup {
+                finish_batch(state, &mut batch, &mut done, caller).await;
+            }
+        }
+        finish_batch(state, &mut batch, &mut done, caller).await;
+        for (call, args, out) in done {
+            let what = if args.is_null() { call.name.clone() } else { tools::summary(&call.name, &args) };
             steps.push(match &out {
                 Ok(_) => format!("- ✓ {what}"),
                 Err(e) => format!("- ✕ {what}：{}", e.chars().take(200).collect::<String>()),
             });
             let out = match (&mut watch, out) {
-                (Some(pages), Ok(page)) if call.name == "web_fetch" => Ok(compare_page(state, pages, args_seen["url"].as_str().unwrap_or(""), page)),
+                (Some(pages), Ok(page)) if call.name == "web_fetch" => Ok(compare_page(state, caller, pages, args["url"].as_str().unwrap_or(""), page)),
                 (_, out) => out,
             };
-            let content = repeats.note(&call.name, &args_seen, out.unwrap_or_else(|e| format!("失敗：{e}")));
+            let content = repeats.note(&call.name, &args, out.unwrap_or_else(|e| format!("失敗：{e}")));
             msgs.push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
         }
     }
@@ -998,9 +1058,10 @@ fn page_diff(old: &str, new: &str) -> Option<String> {
 }
 
 /// 在抓到的網頁前面註明跟上次巡視比有沒有變。全文照樣給：交代可能是新加的，沒變也要看內容。
-fn compare_page(state: &AppState, pages: &mut Pages, url: &str, page: String) -> String {
+fn compare_page(state: &AppState, caller: Caller, pages: &mut Pages, url: &str, page: String) -> String {
     // 剛批准的那一次，結果後面會多一句「以後都允許」，不是網頁的內容。
     let page = page.split("\n（以後都允許：").next().unwrap_or("").to_string();
+    let page = tools::unclip(state, caller, page); // 比全文，省略掉的那一段有變也要看得出來
     let old = state.db.rows("SELECT text,seen_at FROM pages WHERE url=?1", [url]).unwrap_or_default();
     let note = match old.first() {
         None => "（第一次看這個網頁，沒有上次可以比。）".to_string(),
@@ -1014,7 +1075,7 @@ fn compare_page(state: &AppState, pages: &mut Pages, url: &str, page: String) ->
     };
     let out = format!("{note}\n\n{page}");
     pages.push((url.to_string(), page));
-    out
+    tools::clip(state, caller, out)
 }
 
 const TASK_ROLE: &str = "你在背景替使用者完成一項任務。用繁體中文（台灣用語），以 Markdown 輸出完整成果。直接給成果，不要寒暄，也不要反問。";

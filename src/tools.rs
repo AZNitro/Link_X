@@ -116,6 +116,16 @@ pub fn specs(state: &AppState, only: &[&str]) -> Value {
             &["url"],
         ),
         spec(
+            "read_more",
+            "工具結果太長時中間會省略。用這個拿省略的部分，不用重新呼叫原本的工具。知道要找什麼就填 query，比整段讀快。",
+            json!({
+                "id": {"type": "string", "description": "省略的地方寫的 id"},
+                "query": {"type": "string", "description": "只看提到這個字的段落。用短的詞"},
+                "from": {"type": "integer", "description": "從第幾個字開始，可省略"}
+            }),
+            &["id"],
+        ),
+        spec(
             "search_history",
             "在以前的對話裡找使用者或助理說過的話，回傳對話標題、時間和那一段。使用者提到以前聊過的事時用。",
             json!({ "query": {"type": "string", "description": "要找的關鍵字，多個用空白隔開，例如「牙醫 約診」。用短的詞，不要整句"} }),
@@ -254,7 +264,7 @@ pub fn can_add_event(state: &AppState) -> bool {
 /// 背景任務能用的工具：查資料的、存筆記的，加上 MCP 工具。
 /// 不給提醒、目標、再開任務這些：任務是無人看著在跑的，不讓它自己改使用者的安排。
 pub fn task_specs(state: &AppState) -> Value {
-    let Value::Array(mut picked) = specs(state, &["search_text", "search_history", "read_pdf", "web_fetch", "web_search", "calendar_events", "mail_search", "mail_read", "read_skill", "save_note", "hand_over"]) else { unreachable!() };
+    let Value::Array(mut picked) = specs(state, &["search_text", "search_history", "read_pdf", "web_fetch", "web_search", "calendar_events", "mail_search", "mail_read", "read_more", "read_skill", "save_note", "hand_over"]) else { unreachable!() };
     picked.extend(state.mcp.specs());
     Value::Array(picked)
 }
@@ -385,7 +395,7 @@ fn sends_out(name: &str, args: &Value) -> bool {
     }
     !matches!(
         name,
-        "mail_search" | "mail_read" | "calendar_events" | "search_history" | "read_skill" | "search_text" | "read_pdf" | "web_fetch"
+        "mail_search" | "mail_read" | "read_more" | "calendar_events" | "search_history" | "read_skill" | "search_text" | "read_pdf" | "web_fetch"
             | "mcp__chrome__take_snapshot" | "mcp__chrome__list_pages" | "mcp__chrome__wait_for"
     ) && need(name, args).is_none_or(|n| n.kind != "web")
 }
@@ -929,6 +939,8 @@ pub fn check(name: &str, args: &Value) -> Result<(), String> {
             Err("id 要是 mail_search 回傳的信件編號".into())
         }
         "mail_read" => Ok(()),
+        "read_more" if text(args, "id").is_empty() => Err("缺少 id，省略的地方有寫".into()),
+        "read_more" => Ok(()),
         "search_history" if text(args, "query").is_empty() => Err("缺少要找的字 query".into()),
         "search_history" => Ok(()),
         "web_fetch" => url_host(&text(args, "url")).map(|_| ()).ok_or_else(|| "url 要是 http:// 或 https:// 開頭的完整網址".to_string()),
@@ -1012,6 +1024,10 @@ pub fn summary(name: &str, args: &Value) -> String {
         "mail_search" => format!("在學校信箱找「{}」", text(args, "query")),
         "mail_read" => "讀一封學校信箱的信".into(),
         "search_history" => format!("在以前的對話裡找「{}」", text(args, "query")),
+        "read_more" => match text(args, "query") {
+            q if q.is_empty() => "接著讀剛才省略的部分".into(),
+            q => format!("在剛才的長內容裡找「{q}」"),
+        },
         "read_pdf" => format!("讀 PDF {}", text(args, "path")),
         "web_fetch" => format!("抓網頁 {}", text(args, "url")),
         other => other.to_string(),
@@ -1159,23 +1175,106 @@ pub fn execute(state: &AppState, name: &str, args: &Value, mail: bool) -> Result
     }
 }
 
-/// 檔案、網頁、MCP 工具輸出的上限（字元）。超過就截斷，免得一個大檔案塞滿模型的上下文和資料庫。
-const MAX_TOOL_OUTPUT: usize = 30_000;
+/// 檔案、網頁、MCP 工具輸出的上限（字元）。超過就省略中間：模型每多讀一萬字，使用者大約多等 7 秒，
+/// 而且整段會留在對話裡。省略的部分模型可以用 `read_more` 拿。
+const MAX_TOOL_OUTPUT: usize = 12_000;
 /// 太長時留給結尾的字數。網頁的翻頁按鈕、命令的錯誤訊息都在最後面，只留開頭會看不到。
-const TOOL_OUTPUT_TAIL: usize = 8_000;
+const TOOL_OUTPUT_TAIL: usize = 3_000;
+const TOOL_OUTPUT_HEAD: usize = MAX_TOOL_OUTPUT - TOOL_OUTPUT_TAIL;
+/// 最多留幾份全文。
+/// ponytail: 只放記憶體，重啟或太舊就沒了，模型會被告知重新呼叫原本的工具；常常拿不到再改存資料庫。
+const MAX_CUTS: usize = 30;
+const CUT_ID: &str = "read_more 的 id：";
 
-fn clip(s: String) -> String {
+/// 一份被省略過的工具結果。`owner` 是哪個對話或任務的，別的拿不到：裡面可能有信。
+pub struct Cut {
+    owner: (&'static str, i64),
+    id: String,
+    text: String,
+}
+
+/// 太長就省略中間，全文留給同一個對話或任務用 `read_more` 拿。編號由內容算出來，同樣的內容編號一樣。
+pub fn clip(state: &AppState, caller: Caller, s: String) -> String {
     let total = s.chars().count();
     if total <= MAX_TOOL_OUTPUT {
         return s;
     }
+    let Some(owner) = caller.row() else { return shorten(&s, total, "") };
+    let mut h = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&s, &mut h);
+    let id = format!("{:x}", std::hash::Hasher::finish(&h));
+    let out = shorten(&s, total, &format!("缺的部分用 read_more 拿，{CUT_ID}{id}"));
+    let mut cuts = state.cut.lock().unwrap_or_else(|e| e.into_inner());
+    cuts.retain(|c| (c.owner, &c.id) != (owner, &id));
+    cuts.push_back(Cut { owner, id, text: s });
+    if cuts.len() > MAX_CUTS {
+        cuts.pop_front();
+    }
+    out
+}
+
+fn shorten(s: &str, total: usize, how: &str) -> String {
     let at = |n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
     format!(
-        "{}\n…（內容太長，中間省略 {} 字，全部共 {total} 字）…\n{}",
-        &s[..at(MAX_TOOL_OUTPUT - TOOL_OUTPUT_TAIL)],
+        "{}\n…（內容太長，中間省略 {} 字，全部共 {total} 字。{how}）…\n{}",
+        &s[..at(TOOL_OUTPUT_HEAD)],
         total - MAX_TOOL_OUTPUT,
         &s[at(total - TOOL_OUTPUT_TAIL)..]
     )
+}
+
+fn full(state: &AppState, caller: Caller, id: &str) -> Option<String> {
+    let owner = caller.row()?;
+    state.cut.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.owner == owner && c.id == id).map(|c| c.text.clone())
+}
+
+/// `clip` 省略過的換回全文；沒省略過、或已經拿不到，就原樣還回來。
+pub fn unclip(state: &AppState, caller: Caller, s: String) -> String {
+    let id = s.rsplit_once(CUT_ID).and_then(|(_, rest)| rest.split_once('）')).map(|(id, _)| id.to_string());
+    id.and_then(|id| full(state, caller, &id)).unwrap_or(s)
+}
+
+/// 全文的其中一段：有 `query` 就給出現那個字的前後文，沒有就從第 `from` 個字開始接著讀。
+fn more(all: &str, from: usize, query: &str) -> String {
+    const AROUND: usize = 300;
+    const HITS: usize = 8;
+    let all: Vec<char> = all.chars().collect();
+    let total = all.len();
+    let piece = |a: usize, b: usize| all[a..b].iter().collect::<String>();
+    if query.is_empty() {
+        let from = from.min(total);
+        let to = (from + TOOL_OUTPUT_HEAD).min(total);
+        let rest = if to < total { format!("\n（後面還有 {} 字，要接著讀 from 填 {to}）", total - to) } else { String::new() };
+        return format!("第 {from} 到 {to} 字，全部共 {total} 字：\n{}{rest}", piece(from, to));
+    }
+    let low = |c: &char| c.to_lowercase().next().unwrap_or(*c);
+    let (hay, need): (Vec<char>, Vec<char>) = (all.iter().map(low).collect(), query.chars().map(|c| low(&c)).collect());
+    let (mut out, mut i) = (Vec::new(), from);
+    while i + need.len() <= total && out.len() < HITS {
+        if hay[i..].starts_with(&need) {
+            let end = (i + need.len() + AROUND).min(total);
+            out.push(format!("［第 {i} 字］…{}…", piece(i.saturating_sub(AROUND), end)));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if out.is_empty() {
+        return format!("這份內容裡沒有「{query}」。換個說法，或不填 query、用 from 接著讀。");
+    }
+    let rest = if out.len() == HITS { format!("\n（後面可能還有，要接著找 from 填 {i}）") } else { String::new() };
+    format!("「{query}」出現的地方：\n{}{rest}", out.join("\n"))
+}
+
+/// 只查資料、不影響別的呼叫，可以跟其他查詢同時跑的工具。瀏覽器不算：它們共用同一個網頁，要照順序。
+/// `search_history` 也不算：要找到了才知道裡面有沒有信，得先記下標記才輪到下一個。
+pub fn is_lookup(name: &str) -> bool {
+    matches!(name, "search_text" | "read_pdf" | "web_fetch" | "web_search" | "calendar_events" | "mail_search" | "mail_read" | "read_skill" | "read_more")
+        || name.strip_prefix("mcp__filesystem__").is_some_and(|t| FS_READ_TOOLS.contains(&t))
+}
+
+pub fn reads_mail(name: &str) -> bool {
+    matches!(name, "mail_search" | "mail_read")
 }
 
 /// 哪個對話或背景任務要用工具。
@@ -1208,7 +1307,7 @@ impl Caller {
 
 /// 執行工具；MCP 工具走非同步呼叫，內建工具走同步的 `execute`。
 pub async fn execute_async(state: &AppState, name: &str, args: &Value, caller: Caller) -> Result<String, String> {
-    if !name.starts_with("mcp__") && !matches!(name, "search_text" | "search_history" | "read_pdf" | "web_fetch" | "web_search" | "calendar_events" | "add_event" | "mail_search" | "mail_read" | "hand_over") {
+    if !name.starts_with("mcp__") && !matches!(name, "search_text" | "search_history" | "read_pdf" | "web_fetch" | "web_search" | "calendar_events" | "add_event" | "mail_search" | "mail_read" | "read_more" | "hand_over") {
         return execute(state, name, args, caller.seen_mail(state));
     }
     check(name, args)?;
@@ -1240,6 +1339,14 @@ pub async fn execute_async(state: &AppState, name: &str, args: &Value, caller: C
             }
             state.google.add_event(&ev, &id).await.map(|_| format!("已加進行事曆：「{}」，{}，日曆：{}", ev.title, ev.when(), text(args, "calendar")))
         }
+        "read_more" => match full(state, caller, &text(args, "id")) {
+            Some(all) => {
+                let query = text(args, "query");
+                let start = if query.is_empty() { TOOL_OUTPUT_HEAD } else { 0 };
+                Ok(more(&all, int(args, "from").and_then(|n| usize::try_from(n).ok()).unwrap_or(start), &query))
+            }
+            None => Err("這份內容已經不在了，請重新呼叫原本的工具。".into()),
+        },
         "web_search" => match &state.cfg.search_url {
             Some(base) => builtin::web_search(base, &text(args, "query")).await,
             None => Err("沒有設定搜尋引擎（LINK_X_SEARCH_URL）".into()),
@@ -1262,7 +1369,10 @@ pub async fn execute_async(state: &AppState, name: &str, args: &Value, caller: C
         }
         _ => state.mcp.call(name, args).await,
     };
-    res.map(clip).map_err(clip)
+    match res {
+        Ok(s) => Ok(clip(state, caller, s)),
+        Err(s) => Err(clip(state, caller, s)),
+    }
 }
 
 /// 瀏覽器交給使用者之後，最多保留多久。
@@ -1675,13 +1785,29 @@ mod tests {
     }
 
     #[test]
-    fn clips_long_tool_output() {
-        assert_eq!(clip("短的".into()), "短的");
-        assert_eq!(clip("字".repeat(MAX_TOOL_OUTPUT)), "字".repeat(MAX_TOOL_OUTPUT));
-        let long = clip(format!("頭{}尾", "字".repeat(MAX_TOOL_OUTPUT + 3)));
-        assert!(long.starts_with('頭') && long.ends_with('尾'));
-        assert!(long.contains(&format!("省略 5 字，全部共 {} 字", MAX_TOOL_OUTPUT + 5)));
-        assert_eq!(long.matches('字').count(), MAX_TOOL_OUTPUT - 2 + 2); // 留下的字，加上說明裡的兩個「字」
+    fn long_output_keeps_both_ends_and_the_middle_can_be_read() {
+        let all = format!("頭{}牙醫在三樓{}尾", "字".repeat(10_000), "字".repeat(9_000));
+        let total = all.chars().count();
+        let short = shorten(&all, total, "");
+        assert!(short.starts_with('頭') && short.ends_with('尾') && !short.contains("牙醫"));
+        assert!(short.contains(&format!("省略 {} 字，全部共 {total} 字", total - MAX_TOOL_OUTPUT)));
+        let next = more(&all, TOOL_OUTPUT_HEAD, "");
+        assert!(next.contains("牙醫在三樓") && next.contains("from 填 18000"));
+        assert!(more(&all, 18_000, "").ends_with('尾') && more(&all, 999_999, "").contains("全部共"));
+        let hit = more(&all, 0, "牙醫");
+        assert!(hit.contains("［第 10001 字］") && hit.chars().count() < 800);
+        assert!(more(&all, 0, "沒有的字").contains("沒有「沒有的字」"));
+        assert!(more("ABC", 0, "b").contains("ABC")); // 不分大小寫
+    }
+
+    #[test]
+    fn only_independent_reads_run_together() {
+        for name in ["web_search", "web_fetch", "mail_read", "mcp__filesystem__read_text_file"] {
+            assert!(is_lookup(name), "{name}");
+        }
+        for name in ["search_history", "add_reminder", "start_task", "add_event", "hand_over", "mcp__chrome__take_snapshot", "mcp__filesystem__write_file", "mcp__other__get"] {
+            assert!(!is_lookup(name), "{name}");
+        }
     }
 
     #[test]
