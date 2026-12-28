@@ -8,6 +8,7 @@ mod db;
 mod google;
 mod llm;
 mod mcp;
+mod page;
 mod push;
 mod sched;
 mod tools;
@@ -53,6 +54,8 @@ pub struct AppState {
     /// 正在回答的對話編號，0 是沒有。前端靠它顯示「思考中」（批准之後的接續沒有串流可看）。
     /// 有 `chat_lock` 擋著，同時最多一個。
     pub answering: std::sync::atomic::AtomicI64,
+    /// 閘道最近一次算過對話開頭的時間；正在暖機時鎖著（見 `agent::warm`）。
+    pub warm: tokio::sync::Mutex<i64>,
     /// 還沒結束的背景任務（編號和中止把手），取消時用來真的停下它。停下來等批准的也在裡面。
     pub running_tasks: std::sync::Mutex<std::collections::HashMap<i64, tokio::task::AbortHandle>>,
     /// 正在產生摘要的對話，避免同一個對話同時摘要兩次。
@@ -102,7 +105,7 @@ impl AppState {
         ) {
             eprintln!("寫入動態失敗：{e}");
         }
-        push::queue(self, title);
+        push::feed(self, kind, title);
         self.notify(json!({"type": "feed", "kind": kind, "title": title}));
     }
 }
@@ -193,11 +196,14 @@ async fn main() {
         events,
         chat_lock: tokio::sync::Mutex::new(()),
         answering: Default::default(),
+        warm: Default::default(),
         running_tasks: Default::default(),
         summarizing: Default::default(),
     });
 
     tokio::spawn(sched::run(state.clone()));
+    let st = state.clone();
+    tokio::spawn(async move { agent::warm(&st).await });
 
     let app = api::router(state.clone());
     let listener = tokio::net::TcpListener::bind(bind).await.unwrap_or_else(|e| {

@@ -217,6 +217,8 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/set-news?"):  # 測試用：改掉 /news 的內容
             state["page"] = urllib.parse.unquote(self.path.split("?", 1)[1])
             return self._json(200, {})
+        if self.path == "/requests":
+            return self._json(200, state["requests"])
         if self.path == "/ntfy-sent":
             return self._json(200, state["pushed"])
         if self.path == "/news":

@@ -275,7 +275,12 @@ if "/ntfy" in j("GET", "/api/state")[1]["push"]["server"]:
     check("手機通知：測試送得到，主題夠長猜不到", len(got) == 1 and got[0]["topic"] == topic and len(topic) >= 32, got)
     conv = j("POST", "/api/conversations")[1]["id"]
     chat("10 分鐘後提醒我", conv)  # 假模型會設成現在
-    check("手機通知：提醒到期會送", any(p["message"] == "提醒：喝水" for p in pushed("喝水")), pushed("喝水"))
+    got = pushed("你有一個提醒")
+    check("手機通知：提醒到期會送，預設不帶內容", any(p["message"] == "你有一個提醒" for p in got) and not any("喝水" in p["message"] for p in got), got)
+    j("PUT", "/api/settings", {"push_details": True})
+    chat("10 分鐘後提醒我", conv)
+    check("手機通知：打開「顯示內容」才帶提醒的內容", any(p["message"] == "提醒：喝水" for p in pushed("喝水")), pushed("喝水"))
+    check("手機通知：設定可以再關掉", j("PUT", "/api/settings", {"push_details": False})[1]["push"]["details"] is False)
     ap = [e["approval_id"] for e in chat("把這個存成筆記", conv) if e["type"] == "approval"][0]
     check("手機通知：剛提出的先不吵", not any("等你決定" in p["message"] for p in pushed("等你決定", 3)))
     got = pushed("等你決定", 15); time.sleep(6)
@@ -296,7 +301,7 @@ if not ap:
     print("略過 檔案工具（沒有設定 MCP）")
 else:
     info = next(x for x in pending() if x["id"] == ap[0])["info"]
-    check("檔案：批准視窗拿得到可以記住的範圍", info["remember_scopes"] == [a_dir] and "讀取" in info["remember_label"], info)
+    check("檔案：批准視窗拿得到可以記住的範圍", [r["scope"] for r in info["remember"]] == [a_dir] and "讀取" in info["remember_label"], info)
     s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
     check("檔案：第一次要問，選「以後都允許」後記下資料夾", r["status"] == "approved" and r["remembered"] == [a_dir], r)
     check("檔案：權限表多一條讀取規則", [(p["kind"], p["scope"]) for p in perms()] == [("fs_read", a_dir)], perms())
@@ -408,7 +413,7 @@ conv = j("POST", "/api/conversations")[1]["id"]
 ev = chat("把這個存成筆記", conv)
 ap = [e["approval_id"] for e in ev if e["type"] == "approval"][0]
 info = next(x for x in pending() if x["id"] == ap)["info"]
-check("存筆記：批准視窗有「以後都允許」", info["remember_scopes"] == ["save_note"] and info["remember_label"], info)
+check("存筆記：批准視窗有「以後都允許」", [r["scope"] for r in info["remember"]] == ["save_note"] and info["remember_label"], info)
 s, r = j("POST", f"/api/approvals/{ap}/approve_always")
 check("存筆記：記下來了", r["status"] == "approved" and r["remembered"] == ["save_note"], r)
 wait_reply(conv, 1)
@@ -426,7 +431,7 @@ ev = chat(f"抓網頁 {GATEWAY}/page", conv)
 ap = [e["approval_id"] for e in ev if e["type"] == "approval"]
 check("抓網頁：第一次連這個網站要問", len(ap) == 1 and "tool" not in types(ev), ev)
 info = next(x for x in pending() if x["id"] == ap[0])["info"]
-check("抓網頁：可以記住的是網站，不是整個網路", info["remember_scopes"] == ["127.0.0.1"] and "網站" in info["remember_label"], info)
+check("抓網頁：可以記住的是網站，不是整個網路", [r["scope"] for r in info["remember"]] == ["127.0.0.1"] and "網站" in info["remember_label"], info)
 s, r = j("POST", f"/api/approvals/{ap[0]}/approve_always")
 if "內部網路" in r["result"]:
     check("抓網頁：預設不抓本機和內部網路的位址", r["status"] == "failed" and r["remembered"] == [], r)
@@ -736,6 +741,15 @@ else:
     client_file("deny")
     location(location(connect()[1]["url"]))
     check("Google：在同意頁按取消", google()["connected"] is False and "取消" in google()["error"], google())
+
+# 暖機：啟動時先送一次，開頭要跟真正的對話一字不差（不然閘道的快取用不到），剛用過就不再送
+def gateway_requests(): return json.load(urllib.request.urlopen(GATEWAY + "/requests"))
+reqs = gateway_requests()
+warm = [q for q in reqs if q.get("max_tokens") == 1]
+chats = [q for q in reqs if q.get("tools") and "max_tokens" not in q]
+check("暖機：啟動時送一次，開頭和第一次對話完全一樣", len(warm) == 1 and reqs[0] is warm[0] and warm[0]["tools"] == chats[0]["tools"] and warm[0]["messages"][0] == chats[0]["messages"][0], [q["messages"][0]["content"][-300:] for q in (warm + chats)[:2]])
+s, r = j("POST", "/api/warm"); time.sleep(0.5)
+check("暖機：剛用過就不再送", s == 200 and len(gateway_requests()) == len(reqs), (s, r))
 
 print("\n" + ("全部通過" if not fails else f"{len(fails)} 項失敗：" + "、".join(fails)))
 sys.exit(1 if fails else 0)

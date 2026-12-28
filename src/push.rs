@@ -1,6 +1,7 @@
 //! 手機通知：送到 ntfy，網頁關著也收得到。使用者在設定裡開啟才會送。
 //!
-//! 只送標題（提醒的內容、任務名稱），不送內文；等批准的只說有事，不說是什麼。
+//! 預設只說「你有一個提醒」這類的話；使用者打開「顯示內容」才送標題（提醒的內容、任務名稱）。
+//! 內文一律不送，等批准的一律只說有事。
 //! 主題名稱是隨機產生的，知道它的人就看得到通知，所以把它當密碼看待。
 
 use std::time::Duration;
@@ -12,6 +13,27 @@ use crate::AppState;
 /// 目前的主題；沒開啟就是 `None`。
 pub fn topic(state: &AppState) -> Option<String> {
     state.db.kv_get("ntfy_topic").filter(|t| !t.is_empty())
+}
+
+/// 通知要不要帶提醒的內容和任務名稱。沒設定過就是不帶。
+pub fn details(state: &AppState) -> bool {
+    state.db.kv_get("push_details").as_deref() == Some("1")
+}
+
+/// 動態裡多了一筆，通知手機。
+pub fn feed(state: &AppState, kind: &str, title: &str) {
+    queue(state, if details(state) { title } else { plain(kind) });
+}
+
+/// 不帶內容的說法。不認得的種類也不透露標題。
+fn plain(kind: &str) -> &'static str {
+    match kind {
+        "reminder" => "你有一個提醒",
+        "brief" => "今天的摘要好了",
+        "task" => "有一個背景任務結束了",
+        "patrol" => "巡視有發現",
+        _ => "有新的動態，打開來看看",
+    }
 }
 
 /// 送一則，等到有結果才回來。給「傳一則測試」用。

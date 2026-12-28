@@ -59,6 +59,8 @@ pub struct ChatOpts<'a> {
     pub model: &'a str,
     /// 只有設定了才送出；有些模型不認得這個參數。
     pub reasoning_effort: Option<&'a str>,
+    /// 最多輸出幾個 token。平常不限，暖機才用。
+    pub max_tokens: Option<u32>,
 }
 
 impl Llm {
@@ -90,6 +92,9 @@ impl Llm {
         }
         if let Some(e) = opts.reasoning_effort {
             body["reasoning_effort"] = json!(e);
+        }
+        if let Some(n) = opts.max_tokens {
+            body["max_tokens"] = json!(n);
         }
         let url = format!("{}/chat/completions", self.base);
         let started = Instant::now();

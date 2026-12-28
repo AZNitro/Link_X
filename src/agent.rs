@@ -363,6 +363,30 @@ impl Drop for Answering<'_> {
     }
 }
 
+/// 上次呼叫之後幾秒內，閘道的快取應該還在，不用暖機。實測 4 分鐘還在、49 分鐘已經沒了。
+const WARM_FOR_SECS: i64 = 240;
+
+/// 暖機：先送一次開頭一樣的呼叫（系統提示和工具清單，約 12,000 token），只要一個字，
+/// 讓閘道先算好，使用者真的開口時就不用等。啟動時、使用者點進輸入框時呼叫。
+/// 失敗就算了，正式的呼叫自己會回報錯誤。
+pub async fn warm(state: &AppState) {
+    // 只暖預設的模型：使用者換成按量計費的雲端模型時，不替他多花錢。
+    if state.model() != state.cfg.default_model {
+        return;
+    }
+    let Ok(mut last) = state.warm.try_lock() else { return }; // 已經在暖了
+    if db::now() - *last < WARM_FOR_SECS {
+        return;
+    }
+    let (model, effort) = (state.model(), state.reasoning_effort());
+    let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: Some(1) };
+    let msgs = [json!({"role": "system", "content": system_prompt(state, "")}), json!({"role": "user", "content": "（暖機）"})];
+    match state.llm.chat(&opts, &msgs, Some(&tools::specs(state, &[])), |_| {}).await {
+        Ok(_) => *last = db::now(),
+        Err(e) => eprintln!("暖機沒有成功：{}", e.message),
+    }
+}
+
 /// 處理使用者送來的一句話。進度用 `tx` 串流回前端；即使前端斷線也會跑完並存檔。
 pub async fn run_chat(state: Arc<AppState>, conversation_id: i64, text: String, tx: UnboundedSender<Value>) {
     let _guard = state.chat_lock.lock().await;
@@ -514,7 +538,7 @@ async fn summarize(state: &AppState, conversation_id: i64) -> Result<(), String>
     ];
     let model = state.model();
     let effort = state.reasoning_effort();
-    let reply = state.llm.chat(&ChatOpts { model: &model, reasoning_effort: effort.as_deref() }, &msgs, None, |_| {}).await?;
+    let reply = state.llm.chat(&ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: None }, &msgs, None, |_| {}).await?;
     let summary = reply.content.trim();
     if summary.is_empty() {
         return Err("模型沒有產生內容".into());
@@ -533,10 +557,12 @@ async fn summarize(state: &AppState, conversation_id: i64) -> Result<(), String>
 /// 全部決定後由 `resume_after_decision` 接續。
 async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedSender<Value>) -> Result<(), String> {
     let _answering = Answering::start(state, conversation_id);
+    // 正在暖機就等它算完：同一段開頭兩邊各算一次只會更慢。
+    drop(state.warm.lock().await);
     let tool_specs = tools::specs(state, &[]);
     let model = state.model();
     let effort = state.reasoning_effort();
-    let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref() };
+    let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: None };
     let save_tool_result = |call_id: &str, text: &str| {
         state.db.insert(
             "INSERT INTO messages(role,content,tool_call_id,conversation_id,created_at) VALUES('tool',?1,?2,?3,?4)",
@@ -574,6 +600,7 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
             }
         }
         let reply = reply?;
+        *state.warm.lock().await = db::now();
 
         if reply.tool_calls.is_empty() {
             let content = reply.content.trim();
@@ -661,7 +688,7 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
 pub async fn run_brief(state: Arc<AppState>, manual: bool) -> Result<(), String> {
     let model = state.model();
     let effort = state.reasoning_effort();
-    let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref() };
+    let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: None };
     let snap = snapshot(&state);
 
     // 有東西可以講（進行中的目標、還沒完成的提醒），或上次摘要之後有事情發生，才值得寫。
@@ -793,7 +820,7 @@ impl TaskOutput {
 async fn task_rounds(state: &AppState, id: i64, role: &str, request: String, mut watch: Option<&mut Pages>) -> Result<TaskOutput, String> {
     let model = state.model();
     let effort = state.reasoning_effort();
-    let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref() };
+    let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: None };
     let tool_specs = tools::task_specs(state);
     let offered: Vec<&str> = tool_specs.as_array().into_iter().flatten().filter_map(|s| s["function"]["name"].as_str()).collect();
     let mut msgs = vec![

@@ -196,7 +196,7 @@ function showApproval(id) {
       el('div', { class: 'arg-k', text: k }),
       el('pre', { class: 'arg-v', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }),
     ])]));
-  $('approval-remember').textContent = info.remember_label ? `「${info.remember_label}」會記下：${info.remember_scopes.map((scope) => permScope({ kind: info.remember_kind, scope })).join('、')}。之後可以在「權限」撤銷。` : '';
+  $('approval-remember').textContent = info.remember_label ? `「${info.remember_label}」會記下：${info.remember.map(permScope).join('、')}。之後可以在「權限」撤銷。` : '';
   $('approval-acts').replaceChildren(
     smallBtn(handOver ? '處理好了，繼續' : '批准一次', () => decide(a.id, 'approve'), true),
     ...(info.remember_label ? [smallBtn(info.remember_label, () => decide(a.id, 'approve_always'))] : []),
@@ -611,7 +611,7 @@ function renderSkills() {
 }
 // ── 手機通知（ntfy）──
 function renderPush() {
-  const { topic, server } = S.info.push;
+  const { topic, server, details } = S.info.push;
   const host = new URL(server).host;
   $('push-server').textContent = host;
   const set = (action, done) => async () => {
@@ -620,11 +620,19 @@ function renderPush() {
   };
   if (!topic) { $('push-box').replaceChildren(el('div', { class: 'row-acts' }, smallBtn('開啟手機通知', set('on'), true))); return; }
   const link = (text, href) => el('a', { text, href, target: '_blank', rel: 'noreferrer' });
+  const show = el('input', { type: 'checkbox' });
+  show.checked = details;
+  show.addEventListener('change', async () => {
+    $('push-error').textContent = '';
+    try { S.info = await api('PUT', '/api/settings', { push_details: show.checked }); } catch (e) { $('push-error').textContent = e.message; }
+    show.checked = S.info.push.details;
+  });
   $('push-box').replaceChildren(
     el('ol', { class: 'steps' },
       el('li', {}, '手機安裝 ntfy：', link('iPhone', 'https://apps.apple.com/app/ntfy/id1625396347'), '、', link('Android', 'https://play.google.com/store/apps/details?id=io.heckel.ntfy')),
       el('li', {}, '在 ntfy 按「＋」，貼上這個主題（知道它的人就看得到通知，不要給別人）：', el('code', { class: 'topic', text: topic })),
       el('li', {}, '回來按「傳一則測試」')),
+    el('label', { class: 'check' }, show, `在通知裡顯示提醒內容和任務名稱（${host} 看得到）`),
     el('div', { class: 'row-acts' },
       smallBtn('傳一則測試', set('test', '已送出，看一下手機'), true),
       smallBtn('複製主題', async () => {
@@ -861,6 +869,7 @@ async function init() {
 
   // 對話
   const input = $('input');
+  input.addEventListener('focus', () => api('POST', '/api/warm').catch(() => {})); // 打字的時候模型先準備，剛用過的話伺服器會略過
   input.addEventListener('input', autosize);
   input.addEventListener('keydown', (e) => {
     // 注音、倉頡選字時的 Enter 不能送出；觸控裝置的 Enter 當換行
