@@ -355,8 +355,9 @@ async fn thread(State(state): St, Query(q): Query<std::collections::HashMap<Stri
     let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(80).clamp(1, 300);
     let conv: i64 = q.get("conversation_id").and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut rows = state.db.rows(
+        // 背景事件只留提醒和任務（有按鈕可以按）。巡視看「動態」，背景工作的批准看批准視窗和「任務」頁，不塞進每個對話。
         "SELECT id,role,content,created_at FROM messages
-         WHERE id<?1 AND (conversation_id=?2 OR conversation_id IS NULL)
+         WHERE id<?1 AND (conversation_id=?2 OR (conversation_id IS NULL AND json_extract(content,'$.type') IN ('reminder','task')))
            AND (role IN ('user','event') OR (role='assistant' AND content!=''))
          ORDER BY id DESC LIMIT ?3",
         params![before, conv, limit],

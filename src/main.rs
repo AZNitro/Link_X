@@ -106,7 +106,7 @@ impl AppState {
     }
 
     /// 在對話串裡插入一筆事件（工具結果、提醒到期、任務完成…）。不會送給模型。
-    /// `conversation_id` 是事件所屬的對話；`None` 是背景事件（提醒、任務），所有對話都看得到。
+    /// `conversation_id` 是事件所屬的對話；`None` 是背景事件，其中提醒和任務所有對話都看得到，其他的不顯示在對話裡。
     pub fn thread_event(&self, conversation_id: Option<i64>, payload: Value) {
         if let Err(e) = self.db.insert(
             "INSERT INTO messages(role,content,conversation_id,created_at) VALUES('event',?1,?2,?3)",
