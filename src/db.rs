@@ -136,8 +136,9 @@ impl Db {
         if add_column(&conn, "messages", "conversation_id", "INTEGER")? {
             conn.execute("UPDATE messages SET conversation_id=1 WHERE role!='event'", [])?;
         }
+        // 一個對話都沒有才補。不能只看編號 1 在不在，不然使用者刪掉它，重啟後又會冒出來。
         conn.execute(
-            "INSERT OR IGNORE INTO conversations(id,title,created_at,updated_at) VALUES(1,'對話',strftime('%s','now'),strftime('%s','now'))",
+            "INSERT INTO conversations(id,title,created_at,updated_at) SELECT 1,'對話',strftime('%s','now'),strftime('%s','now') WHERE NOT EXISTS (SELECT 1 FROM conversations)",
             [],
         )?;
         add_column(&conn, "approvals", "conversation_id", "INTEGER")?;
@@ -266,4 +267,22 @@ pub fn fmt_time(ts: i64) -> String {
 pub fn weekday(t: &DateTime<Local>) -> &'static str {
     use chrono::Datelike;
     ["週一", "週二", "週三", "週四", "週五", "週六", "週日"][t.weekday().num_days_from_monday() as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn deleted_first_conversation_stays_deleted() {
+        let path = std::env::temp_dir().join(format!("link_x_db_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let ids = |db: &Db| db.rows("SELECT id FROM conversations ORDER BY id", []).unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>();
+        let db = Db::open(&path).unwrap();
+        assert_eq!(ids(&db), [1]);
+        db.exec("INSERT INTO conversations(id,created_at,updated_at) VALUES(2,0,0)", []).unwrap();
+        db.exec("DELETE FROM conversations WHERE id=1", []).unwrap();
+        drop(db);
+        assert_eq!(ids(&Db::open(&path).unwrap()), [2]);
+        let _ = std::fs::remove_file(&path);
+    }
 }

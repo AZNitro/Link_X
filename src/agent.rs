@@ -985,7 +985,6 @@ pub async fn run_patrol(state: &Arc<AppState>, id: i64) {
                 let first = plain_preview(out.body.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 60);
                 let title = format!("巡視：{first}");
                 state.feed_add("patrol", &title, &out.text(), None);
-                state.thread_event(None, json!({"type": "patrol", "summary": title}));
                 (true, first)
             }
         }

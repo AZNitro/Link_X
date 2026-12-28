@@ -617,6 +617,8 @@ if "內部網路" in (f[0]["body"] if f else ""):
     print("略過 巡視比對網頁（要用 LINK_X_FETCH_PRIVATE=1 啟動）")
 else:
     check("巡視：有事就寫進動態", len(f) == 1 and "第一次看這個網頁" in f[0]["body"] and f[0]["title"] == "巡視：公告有新的內容", f)
+    fresh = [x["event"] for x in thread(j("POST", "/api/conversations")[1]["id"])]
+    check("巡視：發現的事和背景批准不塞進聊天，提醒和任務還在", {x["type"] for x in fresh} == {"reminder", "task"}, fresh)
     check("巡視：做完不留在任務清單", not [x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == "巡視"])
     run_patrol()
     check("巡視：網頁沒變就不出聲，只記下看過了", len(patrol_feed()) == 1 and patrol()["note"] == "沒事", (patrol_feed(), patrol()))
