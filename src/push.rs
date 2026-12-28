@@ -1,7 +1,7 @@
 //! 手機通知：送到 ntfy，網頁關著也收得到。使用者在設定裡開啟才會送。
 //!
 //! 預設只說「你有一個提醒」這類的話；使用者打開「顯示內容」才送標題（提醒的內容、任務名稱）。
-//! 內文一律不送，等批准的一律只說有事。
+//! 內文一律不送，等批准的一律只說有事，從信裡看來的也不送標題。
 //! 主題名稱是隨機產生的，知道它的人就看得到通知，所以把它當密碼看待。
 
 use std::time::Duration;
@@ -20,9 +20,9 @@ pub fn details(state: &AppState) -> bool {
     state.db.kv_get("push_details").as_deref() == Some("1")
 }
 
-/// 動態裡多了一筆，通知手機。
-pub fn feed(state: &AppState, kind: &str, title: &str) {
-    queue(state, if details(state) { title } else { plain(kind) });
+/// 動態裡多了一筆，通知手機。來自信件的（`mail`）不管怎麼設定都不帶標題：通知伺服器是別人的。
+pub fn feed(state: &AppState, kind: &str, title: &str, mail: bool) {
+    queue(state, if details(state) && !mail { title } else { plain(kind) });
 }
 
 /// 不帶內容的說法。不認得的種類也不透露標題。

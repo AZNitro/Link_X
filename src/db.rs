@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Datelike, Local, TimeZone};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Params};
 use serde_json::{Map, Value, json};
@@ -150,6 +150,11 @@ impl Db {
         add_column(&conn, "tasks", "run_at", "INTEGER")?;
         add_column(&conn, "tasks", "repeat", "TEXT NOT NULL DEFAULT ''")?;
         add_column(&conn, "tasks", "kind", "TEXT NOT NULL DEFAULT ''")?;
+        // 看過信件（或看過這種內容）的標記：這些只能給 mail.rs 的 MAIL_MODEL 看。設了就不拿掉。
+        for table in ["conversations", "tasks", "approvals", "feed"] {
+            add_column(&conn, table, "mail", "INTEGER NOT NULL DEFAULT 0")?;
+        }
+        add_column(&conn, "approvals", "warning", "TEXT NOT NULL DEFAULT ''")?;
         // 上次關機時執行到一半的批准：不確定做完沒有，不能自動重做（可能是寫入）。
         conn.execute(
             "UPDATE approvals SET status='failed', result='程式在執行途中被關閉，不確定有沒有完成', decided_at=strftime('%s','now') WHERE status='running'",
@@ -263,7 +268,6 @@ pub fn fmt_time(ts: i64) -> String {
     format!("{}（{}）{}", t.format("%m/%d"), weekday(&t), t.format("%H:%M"))
 }
 
-pub fn weekday(t: &DateTime<Local>) -> &'static str {
-    use chrono::Datelike;
+pub fn weekday(t: &impl Datelike) -> &'static str {
     ["週一", "週二", "週三", "週四", "週五", "週六", "週日"][t.weekday().num_days_from_monday() as usize]
 }

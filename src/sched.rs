@@ -123,7 +123,7 @@ fn start_next_task(state: &Arc<AppState>) {
     let next = state
         .db
         .rows(
-            "SELECT id,title,instructions,run_at,repeat,kind FROM tasks WHERE status='queued' AND (run_at IS NULL OR run_at<=?1) ORDER BY id LIMIT 1",
+            "SELECT id,title,instructions,run_at,repeat,kind,mail FROM tasks WHERE status='queued' AND (run_at IS NULL OR run_at<=?1) ORDER BY id LIMIT 1",
             [db::now()],
         )
         .unwrap_or_default();
@@ -137,8 +137,8 @@ fn start_next_task(state: &Arc<AppState>) {
     let repeat = t["repeat"].as_str().unwrap_or("");
     if let Some(next_at) = tools::next_occurrence(t["run_at"].as_i64().unwrap_or(now), repeat, now)
         && let Err(e) = state.db.insert(
-            "INSERT INTO tasks(title,instructions,run_at,repeat,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
-            params![t["title"].as_str().unwrap_or(""), t["instructions"].as_str().unwrap_or(""), next_at, repeat, now],
+            "INSERT INTO tasks(title,instructions,run_at,repeat,created_at,updated_at,mail) VALUES(?1,?2,?3,?4,?5,?5,?6)",
+            params![t["title"].as_str().unwrap_or(""), t["instructions"].as_str().unwrap_or(""), next_at, repeat, now, t["mail"].as_i64().unwrap_or(1)],
         )
     {
         eprintln!("排下一次任務失敗：{e}");

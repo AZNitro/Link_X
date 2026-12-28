@@ -6,6 +6,7 @@ mod api;
 mod builtin;
 mod db;
 mod google;
+mod mail;
 mod llm;
 mod mcp;
 mod page;
@@ -45,8 +46,10 @@ pub struct AppState {
     pub llm: llm::Llm,
     /// 已連線的 MCP server（沒有設定檔時為空）。
     pub mcp: Arc<mcp::McpManager>,
-    /// Google 帳號的唯讀授權。
+    /// 個人的 Google 帳號：行事曆。
     pub google: google::Google,
+    /// UCO 學校的 Google 帳號：讀信。
+    pub uco: google::Google,
     /// 推給所有開著的頁面的即時事件（JSON 字串）。
     pub events: broadcast::Sender<String>,
     /// 對話一次只跑一輪，避免兩個分頁同時送出時歷史交錯。
@@ -69,6 +72,22 @@ impl AppState {
 
     pub fn model(&self) -> String {
         self.db.kv_get("model").filter(|s| !s.is_empty()).unwrap_or_else(|| self.cfg.default_model.clone())
+    }
+
+    /// 這個對話或任務（`table` 是 conversations 或 tasks）看過信件了沒有。查不到就當作看過。
+    pub fn seen_mail(&self, table: &str, id: i64) -> bool {
+        self.db.count(&format!("SELECT COUNT(*) FROM {table} WHERE id=?1 AND mail=1"), [id]).unwrap_or(1) > 0
+    }
+
+    /// 記下看過信件。要在信件內容存進資料庫之前呼叫。
+    pub fn mark_mail(&self, table: &str, id: i64) -> Result<(), String> {
+        self.db.exec(&format!("UPDATE {table} SET mail=1 WHERE id=?1"), [id]).map(|_| ())
+    }
+
+    /// 要用哪個模型：內容裡有信件的，不管設定選了什麼都只用 `MAIL_MODEL`。
+    /// 一律先把要送的內容讀出來，再看有沒有標記：標記比內容先寫，這個順序才不會漏。
+    pub fn model_for(&self, mail: bool) -> String {
+        if mail { mail::MAIL_MODEL.to_string() } else { self.model() }
     }
 
     /// 沒設定過時用 medium：預設模型 muse 不指定的話會用最慢的 xhigh。
@@ -99,13 +118,18 @@ impl AppState {
     }
 
     pub fn feed_add(&self, kind: &str, title: &str, body: &str, ref_id: Option<i64>) {
+        self.feed_add_from(kind, title, body, ref_id, false);
+    }
+
+    /// `mail` 是內容有沒有來自信件的部分。
+    pub fn feed_add_from(&self, kind: &str, title: &str, body: &str, ref_id: Option<i64>, mail: bool) {
         if let Err(e) = self.db.insert(
-            "INSERT INTO feed(kind,title,body,ref_id,created_at) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![kind, title, body, ref_id, db::now()],
+            "INSERT INTO feed(kind,title,body,ref_id,created_at,mail) VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![kind, title, body, ref_id, db::now(), mail],
         ) {
             eprintln!("寫入動態失敗：{e}");
         }
-        push::feed(self, kind, title);
+        push::feed(self, kind, title, mail);
         self.notify(json!({"type": "feed", "kind": kind, "title": title}));
     }
 }
@@ -175,7 +199,8 @@ async fn main() {
     let stream = env("LLM_STREAM").map(|v| v != "0").unwrap_or(true);
     let concurrency = env("LLM_CONCURRENCY").and_then(|v| v.parse().ok()).unwrap_or(2);
     let (events, _) = broadcast::channel(64);
-    let google = google::Google::new(&data_dir, env("LINK_X_GOOGLE_BASE"));
+    let google = google::Google::new(google::PERSONAL, &data_dir, env("LINK_X_GOOGLE_BASE"));
+    let uco = google::Google::new(google::UCO, &data_dir, env("LINK_X_GOOGLE_BASE"));
     let state = Arc::new(AppState {
         cfg: Config {
             app_name: env("LINK_X_NAME").unwrap_or_else(|| "Link_X".into()),
@@ -193,6 +218,7 @@ async fn main() {
         llm: llm::Llm::new(base.clone(), key, stream, concurrency),
         mcp,
         google,
+        uco,
         events,
         chat_lock: tokio::sync::Mutex::new(()),
         answering: Default::default(),

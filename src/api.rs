@@ -86,7 +86,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/mcp", get(mcp_list).post(mcp_add))
         .route("/mcp/{name}", axum::routing::delete(mcp_remove))
         .route("/mcp/{name}/test", post(mcp_test))
-        .route("/google", get(google_status).delete(google_disconnect))
+        .route("/google", get(google_status))
+        .route("/google/{account}", axum::routing::delete(google_disconnect))
         .route("/google/connect", post(google_connect))
         .route("/google/callback", get(google_callback))
         .route("/models", get(models))
@@ -479,7 +480,7 @@ async fn goals(State(state): St) -> ApiResult {
 }
 
 async fn goal_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
-    let res = tools::execute(&state, "add_goal", &body).map_err(|e| bad(&e))?;
+    let res = tools::execute(&state, "add_goal", &body, false).map_err(|e| bad(&e))?;
     Ok(Json(json!({"ok": true, "message": res})))
 }
 
@@ -488,7 +489,7 @@ async fn goal_patch(State(state): St, Path(id): Path<i64>, Json(mut body): Json<
     if let Some(title) = body["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
         state.db.exec("UPDATE goals SET title=?2 WHERE id=?1", params![id, title])?;
     }
-    tools::execute(&state, "update_goal", &body).map_err(|e| bad(&e))?;
+    tools::execute(&state, "update_goal", &body, false).map_err(|e| bad(&e))?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -509,7 +510,7 @@ async fn tasks(State(state): St) -> ApiResult {
 }
 
 async fn task_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
-    let res = tools::execute(&state, "start_task", &body).map_err(|e| bad(&e))?;
+    let res = tools::execute(&state, "start_task", &body, false).map_err(|e| bad(&e))?;
     Ok(Json(json!({"ok": true, "message": res})))
 }
 
@@ -541,7 +542,7 @@ async fn task_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
 
 async fn approvals(State(state): St) -> ApiResult {
     let mut rows = state.db.rows(
-        "SELECT a.id,a.tool,a.summary,a.args,a.origin,a.status,a.result,a.created_at,a.decided_at,t.title AS task_title
+        "SELECT a.id,a.tool,a.summary,a.args,a.origin,a.status,a.result,a.created_at,a.decided_at,a.mail,a.warning,t.title AS task_title
          FROM approvals a LEFT JOIN tasks t ON t.id=a.task_id
          ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END, a.id DESC LIMIT 40",
         [],
@@ -549,7 +550,7 @@ async fn approvals(State(state): St) -> ApiResult {
     // 等決定的那幾筆，補上批准視窗要用的資訊（能不能「以後都允許」、要提醒的事）。
     for r in rows.iter_mut().filter(|r| r["status"] == "pending") {
         let args: Value = serde_json::from_str(r["args"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
-        r["info"] = tools::approval_info(r["tool"].as_str().unwrap_or(""), &args, r["origin"].as_str().unwrap_or(""));
+        r["info"] = tools::approval_info(r["tool"].as_str().unwrap_or(""), &args, r["origin"].as_str().unwrap_or(""), r["mail"] != 0, r["warning"].as_str().unwrap_or(""));
     }
     Ok(Json(json!({"items": rows})))
 }
@@ -578,7 +579,7 @@ async fn memories(State(state): St) -> ApiResult {
 }
 
 async fn memory_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
-    let res = tools::execute(&state, "remember", &body).map_err(|e| bad(&e))?;
+    let res = tools::execute(&state, "remember", &body, false).map_err(|e| bad(&e))?;
     Ok(Json(json!({"ok": true, "message": res})))
 }
 
@@ -611,7 +612,7 @@ async fn patrol_now(State(state): St) -> ApiResult {
 }
 
 async fn rule_add(State(state): St, Json(body): Json<Value>) -> ApiResult {
-    let res = tools::execute(&state, "add_rule", &body).map_err(|e| bad(&e))?;
+    let res = tools::execute(&state, "add_rule", &body, false).map_err(|e| bad(&e))?;
     Ok(Json(json!({"ok": true, "message": res})))
 }
 
@@ -621,7 +622,7 @@ async fn rule_patch(State(state): St, Path(id): Path<i64>, Json(mut body): Json<
 }
 
 async fn rule_delete(State(state): St, Path(id): Path<i64>) -> ApiResult {
-    tools::execute(&state, "remove_rule", &json!({"id": id})).map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
+    tools::execute(&state, "remove_rule", &json!({"id": id}), false).map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -631,7 +632,7 @@ async fn skills(State(state): St) -> ApiResult {
 
 /// 使用者自己在畫面上寫的，不用再批准。同名的就是修改。
 async fn skill_save(State(state): St, Json(body): Json<Value>) -> ApiResult {
-    let res = tools::execute(&state, "save_skill", &body).map_err(|e| bad(&e))?;
+    let res = tools::execute(&state, "save_skill", &body, false).map_err(|e| bad(&e))?;
     Ok(Json(json!({"ok": true, "message": res})))
 }
 
@@ -686,7 +687,11 @@ async fn mcp_remove(State(state): St, ConnectInfo(addr): ConnectInfo<SocketAddr>
 // ───────────────────────── 連接 Google ─────────────────────────
 
 async fn google_status(State(state): St) -> ApiResult {
-    Ok(Json(state.google.status()))
+    Ok(Json(json!({"accounts": [state.google.status(), state.uco.status()]})))
+}
+
+fn google_account<'a>(state: &'a AppState, key: &str) -> Result<&'a google::Google, ApiError> {
+    [&state.google, &state.uco].into_iter().find(|g| g.slot.key == key).ok_or_else(|| bad("沒有這個 Google 帳號的位置"))
 }
 
 /// 回傳 Google 同意頁的網址，由前端打開。Google 只准桌面程式轉回本機位址，
@@ -697,30 +702,37 @@ async fn google_connect(State(state): St, headers: HeaderMap, Json(body): Json<V
         return Err(bad("連接 Google 要在電腦上用 http://127.0.0.1 開啟 Link_X 來做。連接一次之後，手機和其他裝置都能用。"));
     }
     let services: Vec<&str> = body["services"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let url = state.google.start(&format!("http://{host}"), &services).map_err(|e| bad(&e))?;
+    let url = google_account(&state, body["account"].as_str().unwrap_or(""))?.start(&format!("http://{host}"), &services).map_err(|e| bad(&e))?;
     Ok(Json(json!({"url": url})))
 }
 
 async fn google_callback(State(state): St, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
     let get = |k: &str| q.get(k).map(String::as_str);
     let code = get("code").ok_or(get("error").unwrap_or("沒有收到代碼"));
-    let done = match state.google.finish(get("state").unwrap_or(""), code).await {
+    let login = get("state").unwrap_or("");
+    // 看是哪個帳號在等這次登入；都不是的話交給個人帳號那邊回報錯誤。
+    let account = if state.uco.expects(login) { &state.uco } else { &state.google };
+    let done = match account.finish(login, code).await {
         // 使用者剛剛在 Google 按了同意，就是允許讀取；記進權限表，之後在權限頁可以撤銷。
-        // 先清掉舊的：這次沒勾的服務不該留著上次的權限。
-        Ok(services) => tools::revoke_google(&state).and_then(|_| services.iter().try_for_each(|s| tools::allow(&state, "google", s))),
+        // 先清掉這個帳號舊的：這次沒勾的服務不該留著上次的權限。新增活動每次都要問，不記。
+        Ok(services) => tools::revoke_google(&state, account)
+            .and_then(|_| services.iter().filter(|s| *s != "calendar_add").try_for_each(|s| tools::allow(&state, "google", s))),
         Err(e) => Err(e),
     };
     if let Err(e) = done {
-        state.google.set_error(&e);
+        account.set_error(&e);
+    } else if !account.account().is_empty() && state.google.account() == state.uco.account() {
+        account.set_error("兩邊連到同一個 Google 帳號了。如果選錯，請中斷後重新連接，在 Google 的畫面選對帳號。");
     }
     state.notify(json!({"type": "google"}));
     // 結果在設定頁看，不放在網址裡。
     axum::response::Redirect::to("/?google").into_response()
 }
 
-async fn google_disconnect(State(state): St) -> ApiResult {
-    let revoked = state.google.disconnect().await?;
-    tools::revoke_google(&state)?;
+async fn google_disconnect(State(state): St, Path(key): Path<String>) -> ApiResult {
+    let account = google_account(&state, &key)?;
+    let revoked = account.disconnect().await?;
+    tools::revoke_google(&state, account)?;
     state.notify(json!({"type": "google"}));
     Ok(Json(json!({"ok": true, "revoked": revoked})))
 }

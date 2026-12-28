@@ -262,7 +262,7 @@ pub fn html_to_text(html: &str) -> String {
     lines.join("\n")
 }
 
-fn decode_entities(s: &str) -> String {
+pub fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(start) = rest.find('&') {
