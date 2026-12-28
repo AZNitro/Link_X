@@ -192,7 +192,8 @@ function showApproval(id) {
   // 完整的參數：要寫進檔案的內容、要連的網址，都看得到才按得下去
   $('approval-detail').replaceChildren(...(handOver ? [] : [
     el('div', { class: 'arg-k', text: '工具' }), el('pre', { class: 'arg-v', text: a.tool }),
-    ...Object.entries(args).flatMap(([k, v]) => [
+    // calendar_id 是 Google 的內部編號，日曆名稱已經有了
+    ...Object.entries(args).filter(([k]) => k !== 'calendar_id').flatMap(([k, v]) => [
       el('div', { class: 'arg-k', text: k }),
       el('pre', { class: 'arg-v', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }),
     ])]));
@@ -548,7 +549,7 @@ const loadFeed = async () => { S.feed = (await api('GET', '/api/feed')).items; r
 const loadApprovals = async () => { S.approvals = (await api('GET', '/api/approvals')).items; renderApprovals(); };
 const loadPermissions = async () => { S.permissions = (await api('GET', '/api/permissions')).items; renderPermissions(); };
 const PERM_KINDS = { fs_read: '可以讀取的資料夾', fs_write: '可以寫入的資料夾（也可以讀）', web: '可以連的網站', google: '可以讀的 Google 資料', tool: '不用問就能做的動作' };
-const GOOGLE_SERVICES = { calendar: 'Google 行事曆', gmail: 'Gmail 信件' };
+const GOOGLE_SERVICES = { calendar: '看行事曆', calendar_add: '新增活動（每次都會先問你）', gmail: '讀學校的信' };
 function permScope(p) {
   if (p.kind === 'web') return p.scope === '*' ? '所有網站' : p.scope;
   if (p.kind === 'google') return GOOGLE_SERVICES[p.scope] || p.scope;
@@ -644,33 +645,42 @@ function renderPush() {
 
 const loadGoogle = async () => { S.google = await api('GET', '/api/google'); renderGoogle(); };
 function renderGoogle() {
-  const g = S.google;
-  $('google-error').textContent = g.error || '';
-  if (!g.ready && !g.connected) { $('google-box').replaceChildren(el('p', { class: 'hint', text: g.setup })); return; }
+  $('google-box').replaceChildren(...S.google.accounts.map(googleAccount));
+}
+/** 一個 Google 帳號的那一塊：還沒放憑證檔、可以連接、已連接。錯誤寫在自己那一塊裡。 */
+function googleAccount(g) {
+  const error = el('p', { class: 'form-error', role: 'alert', text: g.error || '' });
+  const head = el('div', { class: 'row-top' }, el('span', { class: 'row-title', text: g.label }), g.connected ? el('span', { class: 'status done', text: '已連接' }) : null);
+  const connect = (services) => async () => {
+    try {
+      const { url } = await api('POST', '/api/google/connect', { account: g.key, services: services() });
+      location.href = url;
+    } catch (err) { error.textContent = err.message; }
+  };
   if (g.connected) {
-    $('google-box').replaceChildren(el('div', { class: 'row' },
-      el('div', { class: 'row-top' }, el('span', { class: 'row-title', text: g.account || 'Google 帳號' }), el('span', { class: 'status done', text: '已連接' })),
-      el('div', { class: 'row-body', text: `可以讀：${g.services.map((s) => GOOGLE_SERVICES[s] || s).join('、')}` }),
-      el('div', { class: 'row-acts' }, smallBtn('中斷連接', () => {
-        if (confirm('中斷和 Google 的連接？助理就看不到你的行事曆了。')) act(async () => {
-          const r = await api('DELETE', '/api/google');
-          await Promise.all([loadGoogle(), loadPermissions()]);
-          toast(r.revoked ? '已中斷連接' : '這裡的授權已刪除，但沒聯絡上 Google。請到 Google 帳號的「第三方應用程式」再移除一次');
-        });
-      }, 'quiet'))));
-    return;
+    const missing = g.offers.filter((s) => !g.services.includes(s));
+    return el('div', { class: 'row' }, head,
+      el('div', { class: 'row-body', text: `${g.account ? `${g.account}，` : ''}可以：${g.services.map((s) => GOOGLE_SERVICES[s]).join('、') || '沒有'}` }),
+      missing.length ? el('p', { class: 'hint', text: `還不能：${missing.map((s) => GOOGLE_SERVICES[s]).join('、')}。要用的話請重新連接，在 Google 的畫面把每一項都勾起來。` }) : null,
+      error,
+      el('div', { class: 'row-acts' },
+        missing.length ? smallBtn('重新連接', connect(() => g.offers), true) : null,
+        smallBtn('中斷連接', () => {
+          if (confirm(`中斷「${g.label}」的連接？助理就不能用它${g.services.map((s) => GOOGLE_SERVICES[s]).join('、')}了。另一個帳號不受影響。`)) act(async () => {
+            const r = await api('DELETE', `/api/google/${g.key}`);
+            await Promise.all([loadGoogle(), loadPermissions()]);
+            toast(r.revoked ? '已中斷連接' : '這裡的授權已刪除，但沒聯絡上 Google。請到 Google 帳號的「第三方應用程式」再移除一次');
+          });
+        }, 'quiet')));
   }
-  const boxes = Object.entries(GOOGLE_SERVICES).map(([id, name]) => {
+  if (!g.ready) return el('div', { class: 'row' }, head, el('p', { class: 'hint', text: g.setup }), error);
+  const boxes = g.offers.map((id) => {
     const box = el('input', { type: 'checkbox', value: id });
     box.checked = true;
-    return { box, label: el('label', { class: 'check' }, box, id === 'gmail' ? `${name}（先授權，讀信的功能還沒做好）` : name) };
+    return { box, label: el('label', { class: 'check' }, box, GOOGLE_SERVICES[id]) };
   });
-  $('google-box').replaceChildren(...boxes.map((b) => b.label), el('div', { class: 'row-acts' }, smallBtn('連接 Google', async () => {
-    try {
-      const { url } = await api('POST', '/api/google/connect', { services: boxes.filter((b) => b.box.checked).map((b) => b.box.value) });
-      location.href = url;
-    } catch (err) { $('google-error').textContent = err.message; }
-  }, true)));
+  return el('div', { class: 'row' }, head, ...boxes.map((b) => b.label), error,
+    el('div', { class: 'row-acts' }, smallBtn(`連接${g.label}`, connect(() => boxes.filter((b) => b.box.checked).map((b) => b.box.value)), true)));
 }
 const loadMcp = async () => { S.mcp = await api('GET', '/api/mcp'); renderMcp(); };
 function renderMcp() {

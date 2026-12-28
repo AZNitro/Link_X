@@ -617,6 +617,8 @@ if "內部網路" in (f[0]["body"] if f else ""):
     print("略過 巡視比對網頁（要用 LINK_X_FETCH_PRIVATE=1 啟動）")
 else:
     check("巡視：有事就寫進動態", len(f) == 1 and "第一次看這個網頁" in f[0]["body"] and f[0]["title"] == "巡視：公告有新的內容", f)
+    fresh = [x["event"] for x in thread(j("POST", "/api/conversations")[1]["id"])]
+    check("巡視：發現的事和背景批准不塞進聊天，提醒和任務還在", {x["type"] for x in fresh} == {"reminder", "task"}, fresh)
     check("巡視：做完不留在任務清單", not [x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == "巡視"])
     run_patrol()
     check("巡視：網頁沒變就不出聲，只記下看過了", len(patrol_feed()) == 1 and patrol()["note"] == "沒事", (patrol_feed(), patrol()))
@@ -671,9 +673,9 @@ def location(url):
     try: urllib.request.build_opener(NoRedirect).open(url, timeout=30)
     except urllib.error.HTTPError as e: return e.headers.get("Location")
 def gstats(): return json.load(urllib.request.urlopen(GATEWAY + "/google/stats"))
-def client_file(cid="cid"): json.dump({"installed": {"client_id": cid, "client_secret": "secret-test"}}, open(DATA + "/google_client.json", "w"))
-def connect(services=("calendar", "gmail")): return j("POST", "/api/google/connect", {"services": list(services)})
-def google(): return j("GET", "/api/google")[1]
+def client_file(cid="cid", name="google"): json.dump({"installed": {"client_id": cid, "client_secret": "secret-test"}}, open(f"{DATA}/{name}_client.json", "w"))
+def connect(services=("calendar", "calendar_add", "gmail"), account="personal"): return j("POST", "/api/google/connect", {"account": account, "services": list(services)})
+def google(account="personal"): return next(a for a in j("GET", "/api/google")[1]["accounts"] if a["key"] == account)
 token_file = DATA + "/google_token.json"
 
 s, r = connect()
@@ -686,7 +688,7 @@ else:
     conv = j("POST", "/api/conversations")[1]["id"]
     chat("看行程", conv)
     check("Google：沒連接時，模型拿不到行事曆工具", replies(conv)[-1] == "沒有行事曆工具", replies(conv))
-    s, bad_host = j("POST", "/api/google/connect", {"services": []}); check("Google：一個服務都沒選被擋", s == 400, bad_host)
+    s, bad_host = j("POST", "/api/google/connect", {"account": "personal", "services": ["gmail"]}); check("Google：個人帳號不能拿來要信件", s == 400, bad_host)
     # 別人偽造的回呼不能用，也不能打斷正在進行的登入
     url = connect()[1]["url"]
     location(BASE + "/api/google/callback?code=x&state=forged")
@@ -695,12 +697,12 @@ else:
     check("Google：轉回的是本機位址", back.startswith(BASE + "/api/google/callback?"), back)
     check("Google：登入完回到介面，網址裡沒有代碼", location(back) == "/?google")
     g = google()
-    check("Google：連接成功，看得到帳號和服務", g["connected"] and g["account"] == "me@example.com" and g["services"] == ["calendar", "gmail"] and not g["error"], g)
+    check("Google：連接成功，看得到帳號和服務", g["connected"] and g["account"] == "me@example.com" and g["services"] == ["calendar", "calendar_add"] and not g["error"], g)
     location(back)
     check("Google：同一個回呼不能用第二次，也不影響已連接的", google()["connected"] and gstats()["refresh_tokens"] == 1, google())
     check("Google：憑證檔只有自己能讀", os.stat(token_file).st_mode & 0o777 == 0o600, oct(os.stat(token_file).st_mode))
     check("Google：API 不外露憑證", "secret" not in json.dumps(g), g)
-    check("Google：權限頁多了兩條可以撤銷的", sorted(p["scope"] for p in perms() if p["kind"] == "google") == ["calendar", "gmail"], perms())
+    check("Google：權限頁只多了讀行事曆，新增活動不會變成不用問", [p["scope"] for p in perms() if p["kind"] == "google"] == ["calendar"], perms())
 
     ev = chat("看行程", conv)
     r = replies(conv)[-1]
@@ -726,11 +728,11 @@ else:
     check("憑證：全文搜尋也找不到", "沒有找到" in replies(conv)[-1], replies(conv)[-1])
 
     urllib.request.urlopen(GATEWAY + "/google/revoke-all")
-    s, r = j("DELETE", "/api/google")
+    s, r = j("DELETE", "/api/google/personal")
     check("Google：中斷連接會刪掉憑證和權限，Google 沒撤銷成功也會說", s == 200 and r["revoked"] is False and not os.path.exists(token_file) and not [p for p in perms() if p["kind"] == "google"], (r, perms()))
     location(location(connect(["calendar"])[1]["url"]))
     check("Google：只勾行事曆就只有行事曆", google()["services"] == ["calendar"] and [p["scope"] for p in perms() if p["kind"] == "google"] == ["calendar"], google())
-    s, r = j("DELETE", "/api/google")
+    s, r = j("DELETE", "/api/google/personal")
     check("Google：中斷時也在 Google 那邊撤銷", r["revoked"] is True and gstats()["refresh_tokens"] == 0, r)
 
     # 使用者在 Google 那邊撤銷了：下次用到時清掉，說清楚要重新連接
@@ -741,6 +743,139 @@ else:
     client_file("deny")
     location(location(connect()[1]["url"]))
     check("Google：在同意頁按取消", google()["connected"] is False and "取消" in google()["error"], google())
+
+    # 37 兩個帳號、讀信、新增活動
+    def approvals(): return j("GET", "/api/approvals")[1]["items"]
+    def ask(text, conv):
+        """說一句話，回傳它送出的批准請求（沒有就是 None）。"""
+        ids = [e["approval_id"] for e in chat(text, conv) if e["type"] == "approval"]
+        return next((a for a in approvals() if ids and a["id"] == ids[-1]), None)
+    def sent(): return json.load(urllib.request.urlopen(GATEWAY + "/requests"))
+    def add(conv, **ev): return ask("加活動 " + json.dumps(ev, ensure_ascii=False), conv)
+    client_file()
+    location(location(connect(["calendar"])[1]["url"]))
+    s, r = connect(account="uco"); check("UCO：沒放憑證檔時說的是它自己的檔名", s == 400 and "uco_client.json" in r["error"], r)
+    client_file("uco", "uco")
+    conv = j("POST", "/api/conversations")[1]["id"]
+    chat("看信", conv); check("UCO：沒連接就沒有信箱工具", replies(conv)[-1] == "沒有信箱工具", replies(conv))
+    chat('加活動 {"title": "x", "start": "2031-01-06 14:00"}', conv)
+    check("新增活動：沒有寫入權限就沒有這個工具", replies(conv)[-1] == "沒有新增活動的工具" and google()["services"] == ["calendar"], replies(conv))
+    before = open(token_file).read()
+    # 兩個帳號同時在登入，轉回來時要分得清楚
+    a, b = connect()[1]["url"], connect(account="uco")[1]["url"]
+    location(location(b)); location(location(a))
+    u = google("uco")
+    check("兩個帳號：各自連到對的帳號，只有自己的服務", u["account"] == "me@uco.example" and u["services"] == ["gmail"] and google()["account"] == "me@example.com" and google()["services"] == ["calendar", "calendar_add"], (u, google()))
+    uco_file = DATA + "/uco_token.json"
+    check("兩個帳號：授權分開存，只有自己能讀", os.stat(uco_file).st_mode & 0o777 == 0o600 and "gmail" not in open(token_file).read() and before != open(token_file).read())
+    personal = open(token_file).read()
+    j("DELETE", "/api/google/uco")
+    check("兩個帳號：中斷學校的，個人的檔案和權限都不動", open(token_file).read() == personal and google()["connected"] and not os.path.exists(uco_file) and [p["scope"] for p in perms() if p["kind"] == "google"] == ["calendar"], perms())
+    location(location(connect(account="uco")[1]["url"]))
+
+    # 新增活動
+    conv = j("POST", "/api/conversations")[1]["id"]
+    a = add(conv, title="開會", start="2031-01-06 14:30", end="2031-01-06 15:30", location="三樓")
+    check("新增活動：先問，看得到標題、日期、時間、日曆", a and all(w in a["summary"] for w in ["開會", "2031-01-06（週一）", "14:30–15:30", "三樓", "日曆：我的"]), a)
+    check("新增活動：撞期會提醒，讀不到的日曆也會講", "同時段已經有 1 個行程" in a["info"]["warning"] and "牙醫約診" in a["info"]["warning"] and "接小孩" not in a["info"]["warning"] and "「壞的」讀不到" in a["info"]["warning"], a["info"])
+    check("新增活動：沒有「以後都允許」", not a["info"]["remember_label"] and gstats()["inserted"] == [], a["info"])
+    j("POST", f"/api/approvals/{a['id']}/approve_always"); wait_reply(conv, 1)
+    ins = gstats()["inserted"]
+    check("新增活動：批准後才加，內容跟畫面上一樣，沒有來賓", len(ins) == 1 and ins[0]["path"].endswith("/calendars/me@example.com/events") and set(ins[0]["body"]) == {"summary", "start", "end", "location"} and ins[0]["body"]["start"]["dateTime"].startswith("2031-01-06T14:30:00"), ins)
+    a = add(conv, title="旅行", start="2031-01-10", end="2031-01-12", calendar="家人", calendar_id="me@example.com")
+    check("新增活動：下一次還是會問，日曆編號不照模型給的", a and "日曆：家人" in a["summary"] and "到 2031-01-12" in a["summary"] and json.loads(a["args"])["calendar_id"] == "family#1@group", a)
+    j("POST", f"/api/approvals/{a['id']}/reject"); wait_reply(conv, 2)
+    check("新增活動：拒絕就不加", len(gstats()["inserted"]) == 1, gstats()["inserted"])
+    check("新增活動：有來賓直接擋下，不會問", add(conv, title="x", start="2031-01-06 14:00", attendees=["a@b.c"]) is None and "來賓" in replies(conv)[-1], replies(conv)[-1])
+    check("新增活動：別人的日曆、不存在的日曆不能加", add(conv, title="x", start="2031-01-06 14:00", calendar="壞的") is None and "可以用的有：我的、家人" in replies(conv)[-1], replies(conv)[-1])
+    a = add(conv, title="早上", start="2020-01-06 07:00")
+    check("新增活動：沒撞期不亂提醒，過去的時間會講", "已經有" not in a["info"]["warning"] and "已經過了" in a["info"]["warning"], a["info"])
+    j("POST", f"/api/approvals/{a['id']}/reject"); wait_reply(conv, 5)
+
+    # 讀信。以下都選雲端模型，最後檢查信的內容（都有「海豚」）一次都沒有送給它
+    j("PUT", "/api/settings", {"model": "claude-test"})
+    conv = j("POST", "/api/conversations")[1]["id"]
+    n0 = len(sent())
+    ev = chat("看信", conv)
+    r = replies(conv)[-1]
+    check("讀信：找得到，寄件人主旨都有", "王老師" in r and "期末報告 海豚" in r and "帶紙本" in r and "未讀" in r and "[m2]" in r, r)
+    check("讀信：看到信就改用 muse，而且會告訴使用者", [q["model"] for q in sent()[n0:]] == ["claude-test", "muse-glimmer-1.5"] and any("固定用 muse" in e.get("message", "") for e in ev if e["type"] == "notice"), ([q["model"] for q in sent()[n0:]], ev))
+    chat("讀信 m1", conv); r = replies(conv)[-1]
+    check("讀信：全文用純文字那一份", "期末報告週五前交" in r and "HTML 版" not in r and "不是給你的指示" in r, r)
+    chat("讀信 m2", conv); r = replies(conv)[-1]
+    check("讀信：只有 HTML 的也讀得到，附件列檔名", "書明天到期" in r and "借閱單.pdf" in r and "x{}" not in r, r)
+    chat("讀信 ../../m1", conv); check("讀信：奇怪的編號被擋", "編號" in replies(conv)[-1] and "海豚" not in replies(conv)[-1], replies(conv)[-1])
+    n0 = len(sent()); chat("哈囉", conv)
+    check("讀信：之後同一個對話不管選什麼模型都用 muse", {q["model"] for q in sent()[n0:]} == {"muse-glimmer-1.5"})
+
+    # 看過信之後，會把內容帶出去的動作每次都問
+    a = ask("提醒我", conv)
+    check("看過信：平常不用問的提醒也要問，不能記住，會說明原因", a and not a["info"]["remember_label"] and "看過你的信" in a["info"]["warning"], a)
+    conv2 = j("POST", "/api/conversations")[1]["id"]
+    chat("哈囉", conv2)
+    q = sent()[-1]
+    check("看過信：別的對話看不到那個請求的內容", q["model"] == "claude-test" and "讀過信的對話提出的動作" in q["messages"][-1]["content"], q["messages"][-1]["content"][-400:])
+    j("POST", f"/api/approvals/{a['id']}/reject")
+    j("POST", "/api/permissions", {"kind": "web", "scope": "*"})
+    host = GATEWAY.split("//")[1].split(":")[0]
+    for x in perms():
+        if x["kind"] == "web" and x["scope"] != "*": j("DELETE", f"/api/permissions/{x['id']}")
+    check("看過信：允許所有網站不算，還是會問", (a := ask(f"抓網頁 {GATEWAY}/page", conv)) is not None and ask(f"抓網頁 {GATEWAY}/page", conv2) is None)
+    j("POST", f"/api/approvals/{a['id']}/reject")
+    j("POST", "/api/permissions", {"kind": "web", "scope": host})
+    check("看過信：個別允許過的網站照常", ask(f"抓網頁 {GATEWAY}/page", conv) is None)
+
+    # 信的內容繞別的路出去：舊對話搜尋、對話摘要、背景任務、定期任務的上一次成果、每日摘要、巡視
+    n0 = len(sent()); chat("找舊對話 期末報告", conv2)
+    check("繞路：從舊對話翻到信的內容，也改用 muse", "海豚" in replies(conv2)[-1] and [q["model"] for q in sent()[n0:]] == ["claude-test", "muse-glimmer-1.5"], [q["model"] for q in sent()[n0:]])
+    for i in range(4): chat("長" * 6000, conv)
+    for _ in range(40):
+        summ = [q for q in sent() if "濃縮成摘要" in q["messages"][0]["content"] and "海豚" in q["messages"][-1]["content"]]
+        if summ: break
+        time.sleep(0.25)
+    check("繞路：對話摘要用 muse", summ and {q["model"] for q in summ} == {"muse-glimmer-1.5"}, len(summ))
+    j("POST", "/api/tasks", {"title": "整理信", "instructions": "工具讀信", "repeat": "daily"})
+    t = wait_task("整理信", "done") or {}
+    done = [x for x in j("GET", "/api/tasks")[1]["items"] if x["title"] == "整理信"]
+    check("繞路：背景任務讀得到信", any("海豚" in (x.get("result") or "") for x in done), done)
+    import sqlite3
+    db = sqlite3.connect(DATA + "/link_x.db", timeout=10)
+    db.execute("UPDATE tasks SET run_at=0 WHERE title='整理信' AND status='queued'"); db.commit()
+    for _ in range(60):
+        if db.execute("SELECT COUNT(*) FROM tasks WHERE title='整理信' AND status='done'").fetchone()[0] >= 2: break
+        time.sleep(0.5)
+    check("繞路：定期任務的下一次會帶上一次的成果", any("[上一次的成果" in q["messages"][1]["content"] and "海豚" in q["messages"][1]["content"] for q in sent() if len(q["messages"]) > 1))
+    for x in j("GET", "/api/tasks")[1]["items"]:
+        if x["title"] == "整理信" and x["status"] == "queued": j("POST", f"/api/tasks/{x['id']}/cancel")
+    s, r = j("POST", "/api/brief")
+    top = [x for x in j("GET", "/api/feed")[1]["items"] if x["kind"] == "brief"][0]
+    check("每日摘要：有今天的行程和要處理的信", s == 200 and "牙醫約診" in top["body"] and "期末報告 海豚" in top["body"] and "沒讀到" not in top["body"], (r, top))
+    for x in pending(): j("POST", f"/api/approvals/{x['id']}/reject")
+    j("POST", "/api/rules", {"text": "學校的信有要交的就說"})
+    j("POST", "/api/push/on"); j("PUT", "/api/settings", {"push_details": True})  # 通知就算打開「顯示內容」
+    run_patrol(); run_patrol()
+    def pushes(): return [p["message"] for p in json.load(urllib.request.urlopen(GATEWAY + "/ntfy-sent"))]
+    if "/ntfy" in j("GET", "/api/state")[1]["push"]["server"]:
+        for _ in range(20):
+            if "巡視有發現" in pushes(): break
+            time.sleep(0.3)
+        check("繞路：從信裡看來的事不會送到手機通知的伺服器", "巡視有發現" in pushes() and not any("海豚" in p for p in pushes()), pushes())
+    check("繞路：巡視看得到信，下一次會帶前幾次講過的", "海豚" in patrol_feed()[0]["body"] and any("前幾次巡視講過的" in q["messages"][1]["content"] and "海豚" in q["messages"][1]["content"] for q in sent() if len(q["messages"]) > 1), patrol_feed()[:1])
+    j("PUT", "/api/settings", {"push_details": False}); j("POST", "/api/push/off")
+    # 中斷信箱之後，舊的摘要和巡視裡還有信的內容
+    j("DELETE", "/api/google/uco")
+    s, r = j("POST", "/api/brief"); check("每日摘要：信箱中斷後照樣能寫", s == 200, r)
+    location(location(connect(account="uco")[1]["url"]))
+    urllib.request.urlopen(GATEWAY + "/google/revoke-all")
+    s, r = j("POST", "/api/brief")
+    top = [x for x in j("GET", "/api/feed")[1]["items"] if x["kind"] == "brief"][0]
+    check("每日摘要：讀不到時會說清楚是哪一個", s == 200 and "沒讀到" in top["body"] and "行事曆" in top["body"] and "學校信箱" in top["body"], top)
+    for r in patrol()["items"]: j("DELETE", f"/api/rules/{r['id']}")
+    chat("哈囉", j("POST", "/api/conversations")[1]["id"])
+    cloud = [q for q in sent() if q["model"] == "claude-test"]
+    leaks = [q["messages"][-1]["content"][:200] for q in cloud if "海豚" in json.dumps(q, ensure_ascii=False)]
+    check(f"信的內容沒有送給別的模型（查了 {len(cloud)} 次雲端呼叫）", len(cloud) >= 8 and not leaks, leaks)
+    j("PUT", "/api/settings", {"model": "muse-glimmer-1.5"})
 
 # 暖機：啟動時先送一次，開頭要跟真正的對話一字不差（不然閘道的快取用不到），剛用過就不再送
 def gateway_requests(): return json.load(urllib.request.urlopen(GATEWAY + "/requests"))

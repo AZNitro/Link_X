@@ -175,13 +175,41 @@ pub fn specs(state: &AppState, only: &[&str]) -> Value {
     if state.google.has("calendar") {
         all.push(spec(
             "calendar_events",
-            "查使用者 Google 行事曆上的行程（只能看，不能改）。回傳日期、時間、標題、地點。",
+            "查使用者 Google 行事曆上的行程。回傳日期、時間、標題、地點。",
             json!({
                 "from": {"type": "string", "description": "從哪一天開始，格式 YYYY-MM-DD，不填是今天"},
                 "to": {"type": "string", "description": "到哪一天為止（含），不填是開始後 7 天"},
                 "query": {"type": "string", "description": "只找提到這個字的行程，可省略"}
             }),
             &[],
+        ));
+    }
+    if can_add_event(state) {
+        all.push(spec(
+            "add_event",
+            "在使用者的 Google 行事曆新增一個活動。每次都會先給使用者看過才加，同時段有別的行程系統會一起提醒他。不能加來賓，也不能改或刪現有的活動。",
+            json!({
+                "title": {"type": "string", "description": "活動標題"},
+                "start": {"type": "string", "description": "開始，當地時間，格式 YYYY-MM-DD HH:MM；整天的活動只寫 YYYY-MM-DD"},
+                "end": {"type": "string", "description": "結束，格式跟 start 一樣；整天的活動寫最後一天。不填是 1 小時（整天的就是當天）"},
+                "location": {"type": "string", "description": "地點，可省略"},
+                "calendar": {"type": "string", "description": "日曆的名稱，使用者有指定才填；不填是主要日曆"}
+            }),
+            &["title", "start"],
+        ));
+    }
+    if state.uco.has("gmail") {
+        all.push(spec(
+            "mail_search",
+            "搜尋使用者的學校信箱（UCO），回傳每封信的編號、時間、寄件人、主旨和開頭。只能看，不能寄信、刪信或改信。",
+            json!({ "query": {"type": "string", "description": "Gmail 搜尋語法，例如 from:王老師、subject:報告、is:unread、newer_than:7d、in:inbox，可以用空白組合"} }),
+            &["query"],
+        ));
+        all.push(spec(
+            "mail_read",
+            "讀一封信的全文。",
+            json!({ "id": {"type": "string", "description": "mail_search 回傳的信件編號"} }),
+            &["id"],
         ));
     }
     if state.db.count("SELECT COUNT(*) FROM skills", []).unwrap_or(0) > 0 {
@@ -218,10 +246,15 @@ pub fn specs(state: &AppState, only: &[&str]) -> Value {
     Value::Array(picked)
 }
 
+/// 可以新增活動了沒有：要能看日曆清單，也要有寫入的權限（以前連接的帳號沒有，要重新連接）。
+pub fn can_add_event(state: &AppState) -> bool {
+    state.google.has("calendar") && state.google.has("calendar_add")
+}
+
 /// 背景任務能用的工具：查資料的、存筆記的，加上 MCP 工具。
 /// 不給提醒、目標、再開任務這些：任務是無人看著在跑的，不讓它自己改使用者的安排。
 pub fn task_specs(state: &AppState) -> Value {
-    let Value::Array(mut picked) = specs(state, &["search_text", "search_history", "read_pdf", "web_fetch", "web_search", "calendar_events", "read_skill", "save_note", "hand_over"]) else { unreachable!() };
+    let Value::Array(mut picked) = specs(state, &["search_text", "search_history", "read_pdf", "web_fetch", "web_search", "calendar_events", "mail_search", "mail_read", "read_skill", "save_note", "hand_over"]) else { unreachable!() };
     picked.extend(state.mcp.specs());
     Value::Array(picked)
 }
@@ -282,6 +315,9 @@ pub fn need(name: &str, args: &Value) -> Option<Need> {
         "search_text" => return scoped("fs_read", paths(&["path"], resolve_path)),
         "read_pdf" => return scoped("fs_read", paths(&["path"], fs_root)),
         "calendar_events" => return scoped("google", vec!["calendar".to_string()]),
+        "mail_search" | "mail_read" => return scoped("google", vec!["gmail".to_string()]),
+        // 會改到使用者真的行事曆：每次都要看過標題、時間和日曆，不能設成不用問。
+        "add_event" => return scoped("tool", Vec::new()),
         "web_fetch" => return scoped("web", url_host(&text(args, "url")).into_iter().collect()),
         _ => {}
     }
@@ -337,9 +373,36 @@ fn grants(name: &str, args: &Value) -> Vec<(&'static str, String)> {
     needs.into_iter().flat_map(|n| n.scopes.into_iter().map(move |s| (n.kind, s))).collect()
 }
 
+/// 這個呼叫會不會把內容帶出去或留下來。看過信件的對話和任務，這種動作每次都問，「以後都允許」也不算：
+/// 信是別人寫的，可能騙助理把信的內容送走；存下來的東西，之後換成雲端模型也看得到。
+/// 沒列在這裡的都算會。連網站不在這裡判斷：要有那個網站自己的允許（`*` 所有網站不算），見 `needs_approval`。
+fn sends_out(name: &str, args: &Value) -> bool {
+    if file_need(name, args).is_some() {
+        return true;
+    }
+    if let Some(tool) = name.strip_prefix("mcp__filesystem__") {
+        return !FS_READ_TOOLS.contains(&tool);
+    }
+    !matches!(
+        name,
+        "mail_search" | "mail_read" | "calendar_events" | "search_history" | "read_skill" | "search_text" | "read_pdf" | "web_fetch"
+            | "mcp__chrome__take_snapshot" | "mcp__chrome__list_pages" | "mcp__chrome__wait_for"
+    ) && need(name, args).is_none_or(|n| n.kind != "web")
+}
+
 /// 要不要先問使用者。助理自己主動提出的動作（每日摘要後的建議）永遠先問，權限表蓋不過它。
-pub fn needs_approval(state: &AppState, name: &str, args: &Value, origin: Origin) -> bool {
-    needs_approval_for(name, args, origin, &|kind, scope| is_allowed(&state.db, kind, scope))
+/// `mail` 是這個對話或任務看過信件了沒有。
+pub fn needs_approval(state: &AppState, name: &str, args: &Value, origin: Origin, mail: bool) -> bool {
+    (mail && sends_out(name, args))
+        || needs_approval_for(name, args, origin, &|kind, scope| {
+            is_allowed(&state.db, kind, scope) && !(mail && kind == "web" && !site_allowed(&state.db, scope))
+        })
+}
+
+/// 這個網站（或它的上層網域）有自己的允許，不是靠 `*`。
+fn site_allowed(db: &db::Db, host: &str) -> bool {
+    let rows = db.rows("SELECT scope FROM permissions WHERE kind='web' AND scope!='*'", []).unwrap_or_default();
+    rows.iter().any(|r| rule_matches("web", host, "web", r["scope"].as_str().unwrap_or("")))
 }
 
 fn needs_approval_for(name: &str, args: &Value, origin: Origin, allowed: &dyn Fn(&str, &str) -> bool) -> bool {
@@ -490,8 +553,10 @@ pub fn is_allowed(db: &db::Db, kind: &str, scope: &str) -> bool {
 }
 
 /// 批准視窗要多顯示的東西：能不能選「以後都允許」（按鈕上的字、會記下哪些範圍），以及要特別提醒的事。
-pub fn approval_info(tool: &str, args: &Value, origin: &str) -> Value {
-    let grants = if origin == "brief" { Vec::new() } else { grants(tool, args) };
+/// `mail` 是提出的對話或任務看過信件，`warning` 是送出請求時就查好的提醒（例如撞期）。
+pub fn approval_info(tool: &str, args: &Value, origin: &str, mail: bool, warning: &str) -> Value {
+    let guarded = mail && sends_out(tool, args);
+    let grants = if origin == "brief" || guarded { Vec::new() } else { grants(tool, args) };
     // 同時要工具和資料夾兩種權限時，按鈕寫資料夾那個（排在後面）；會記下的全部另外列出來。
     let label = grants.last().map(|(kind, _)| match *kind {
         "fs_read" => "以後都允許讀取這個資料夾",
@@ -502,10 +567,20 @@ pub fn approval_info(tool: &str, args: &Value, origin: &str) -> Value {
     });
     let target = if tool.ends_with("__write_file") { &args["path"] } else { &args["filePath"] };
     let overwrite = target.as_str().is_some_and(|p| std::path::Path::new(p).is_file());
+    let mut warnings: Vec<&str> = Vec::new();
+    if !warning.is_empty() {
+        warnings.push(warning);
+    }
+    if overwrite {
+        warnings.push("這個檔案已經存在，批准後會被整個蓋掉。");
+    }
+    if mail && !matches!(tool, "mail_search" | "mail_read" | "calendar_events") {
+        warnings.push("助理在這裡看過你的信。批准前看一下內容有沒有信裡的東西：批准後會送出去或存下來，之後換成雲端模型也看得到。");
+    }
     json!({
         "remember_label": label,
         "remember": grants.iter().map(|(kind, scope)| json!({"kind": kind, "scope": scope})).collect::<Vec<_>>(),
-        "warning": overwrite.then_some("這個檔案已經存在，批准後會被整個蓋掉。"),
+        "warning": warnings.join("\n"),
     })
 }
 
@@ -522,7 +597,7 @@ pub fn allow(state: &AppState, kind: &str, scope: &str) -> Result<(), String> {
             }
             host
         }
-        "google" if crate::google::SERVICES.iter().any(|(n, _)| *n == scope) => scope.to_string(),
+        "google" if matches!(scope, "calendar" | "gmail") => scope.to_string(),
         "tool" if matches!(scope, "save_note" | "web_search") || scope.starts_with("mcp__") => scope.to_string(),
         "tool" => return Err("只有存筆記檔（save_note）、上網搜尋（web_search）和 MCP 工具可以設成不用問".into()),
         _ => return Err("沒有這種權限".into()),
@@ -539,9 +614,11 @@ pub fn revoke(state: &AppState, id: i64) -> Result<bool, String> {
     Ok(n > 0)
 }
 
-/// 中斷或重新連接 Google 時，拿掉跟它有關的所有允許規則。
-pub fn revoke_google(state: &AppState) -> Result<(), String> {
-    state.db.exec("DELETE FROM permissions WHERE kind='google'", [])?;
+/// 中斷或重新連接一個 Google 帳號時，拿掉它的允許規則，不動另一個帳號的。
+pub fn revoke_google(state: &AppState, account: &crate::google::Google) -> Result<(), String> {
+    for service in account.offers() {
+        state.db.exec("DELETE FROM permissions WHERE kind='google' AND scope=?1", [service])?;
+    }
     state.notify(json!({"type": "permissions"}));
     Ok(())
 }
@@ -713,14 +790,15 @@ const HISTORY_AROUND: usize = 100;
 /// 不找工具結果：那是檔案和網頁的內容，不是聊過的事。
 /// `current` 是正在問的對話：還沒濃縮成摘要的部分模型本來就看得到，跳過，不然最先找到的永遠是這句問題自己。
 /// ponytail: 整張表掃一遍。SQLite 的 trigram 全文索引找不到兩個字的中文詞；訊息多到會慢時，三個字以上的再改走索引。
-fn search_history(db: &db::Db, query: &str, current: Option<i64>) -> Result<String, String> {
+/// 第二個回傳值是找到的內容有沒有來自看過信件的對話。
+fn search_history(db: &db::Db, query: &str, current: Option<i64>) -> Result<(String, bool), String> {
     let words: Vec<String> = query.split_whitespace().take(HISTORY_WORDS).map(str::to_lowercase).collect();
     // 對話編號是整數，直接寫進 SQL；使用者的字一律用參數。
     let current = current.unwrap_or(0);
     let score = (1..=words.len()).map(|i| format!("(instr(lower(m.content), ?{i})>0)")).collect::<Vec<_>>().join("+");
     let rows = db.rows(
         &format!(
-            "SELECT * FROM (SELECT m.id, m.role, m.content, m.created_at, m.conversation_id, c.title, {score} AS score
+            "SELECT * FROM (SELECT m.id, m.role, m.content, m.created_at, m.conversation_id, c.title, c.mail, {score} AS score
              FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.role IN ('user','assistant')
                 AND NOT (m.conversation_id={current} AND m.id>c.summary_upto))
              WHERE score>0 ORDER BY score DESC, id DESC LIMIT 200"
@@ -729,12 +807,14 @@ fn search_history(db: &db::Db, query: &str, current: Option<i64>) -> Result<Stri
     )?;
     let mut per_conv: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
     let mut out: Vec<String> = Vec::new();
+    let mut mail = false;
     for r in &rows {
         let n = per_conv.entry(r["conversation_id"].as_i64().unwrap_or(0)).or_default();
         if *n >= HISTORY_HITS_PER_CONV {
             continue;
         }
         *n += 1;
+        mail |= r["mail"] != 0;
         out.push(format!(
             "- {}，對話「{}」，{}：{}",
             db::local(r["created_at"].as_i64().unwrap_or(0)).format("%Y-%m-%d %H:%M"),
@@ -747,9 +827,9 @@ fn search_history(db: &db::Db, query: &str, current: Option<i64>) -> Result<Stri
         }
     }
     if out.is_empty() {
-        return Ok(format!("以前的對話裡沒有提到「{query}」。可以換個說法或更短的詞再找一次。"));
+        return Ok((format!("以前的對話裡沒有提到「{query}」。可以換個說法或更短的詞再找一次。"), false));
     }
-    Ok(format!("以前的對話（文中的「明天」「下週」是從那一則的日期算起）：\n{}", out.join("\n")))
+    Ok((format!("以前的對話（文中的「明天」「下週」是從那一則的日期算起）：\n{}", out.join("\n")), mail))
 }
 
 /// 第一個出現的關鍵字前後的一段，壓成一行。
@@ -842,6 +922,13 @@ pub fn check(name: &str, args: &Value) -> Result<(), String> {
             Ok(())
         }
         "calendar_events" => crate::google::date_range(&text(args, "from"), &text(args, "to"), Local::now().date_naive()).map(|_| ()),
+        "add_event" => crate::google::NewEvent::parse(args).map(|_| ()),
+        "mail_search" if text(args, "query").is_empty() => Err("缺少要找的條件 query，例如 in:inbox newer_than:7d".into()),
+        "mail_search" => Ok(()),
+        "mail_read" if text(args, "id").is_empty() || !text(args, "id").chars().all(|c| c.is_ascii_alphanumeric()) => {
+            Err("id 要是 mail_search 回傳的信件編號".into())
+        }
+        "mail_read" => Ok(()),
         "search_history" if text(args, "query").is_empty() => Err("缺少要找的字 query".into()),
         "search_history" => Ok(()),
         "web_fetch" => url_host(&text(args, "url")).map(|_| ()).ok_or_else(|| "url 要是 http:// 或 https:// 開頭的完整網址".to_string()),
@@ -914,6 +1001,16 @@ pub fn summary(name: &str, args: &Value) -> String {
             };
             format!("看 Google 行事曆{range}{}", if q.is_empty() { String::new() } else { format!("，找「{q}」") })
         }
+        "add_event" => match crate::google::NewEvent::parse(args) {
+            Ok(ev) => {
+                let place = if ev.location.is_empty() { String::new() } else { format!("，地點：{}", ev.location) };
+                let cal = text(args, "calendar");
+                format!("新增行事曆活動「{}」，{}{place}，日曆：{}", ev.title, ev.when(), if cal.is_empty() { "主要日曆" } else { &cal })
+            }
+            Err(_) => "新增行事曆活動".into(),
+        },
+        "mail_search" => format!("在學校信箱找「{}」", text(args, "query")),
+        "mail_read" => "讀一封學校信箱的信".into(),
         "search_history" => format!("在以前的對話裡找「{}」", text(args, "query")),
         "read_pdf" => format!("讀 PDF {}", text(args, "path")),
         "web_fetch" => format!("抓網頁 {}", text(args, "url")),
@@ -921,8 +1018,8 @@ pub fn summary(name: &str, args: &Value) -> String {
     }
 }
 
-/// 真的去做。回傳給模型看的結果文字。
-pub fn execute(state: &AppState, name: &str, args: &Value) -> Result<String, String> {
+/// 真的去做。回傳給模型看的結果文字。`mail` 是提出的對話或任務看過信件了沒有：它開的任務也要跟著標記。
+pub fn execute(state: &AppState, name: &str, args: &Value, mail: bool) -> Result<String, String> {
     check(name, args)?;
     let now = db::now();
     match name {
@@ -1015,8 +1112,8 @@ pub fn execute(state: &AppState, name: &str, args: &Value) -> Result<String, Str
             // 要重複就一定要有起點；沒指定時間的重複任務從現在開始算。
             let run_at = parse_due(&text(args, "run_at")).ok().or((!repeat.is_empty()).then_some(now));
             let id = state.db.insert(
-                "INSERT INTO tasks(title,instructions,run_at,repeat,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
-                params![text(args, "title"), text(args, "instructions"), run_at, repeat, now],
+                "INSERT INTO tasks(title,instructions,run_at,repeat,created_at,updated_at,mail) VALUES(?1,?2,?3,?4,?5,?5,?6)",
+                params![text(args, "title"), text(args, "instructions"), run_at, repeat, now, mail],
             )?;
             state.notify(json!({"type": "tasks"}));
             let when = match run_at {
@@ -1081,11 +1178,38 @@ fn clip(s: String) -> String {
     )
 }
 
+/// 哪個對話或背景任務要用工具。
+#[derive(Clone, Copy)]
+pub enum Caller {
+    Chat(i64),
+    Task(i64),
+    /// 每日摘要後的建議：沒有接下去的對話。
+    Nobody,
+}
+
+impl Caller {
+    fn row(self) -> Option<(&'static str, i64)> {
+        match self {
+            Caller::Chat(id) => Some(("conversations", id)),
+            Caller::Task(id) => Some(("tasks", id)),
+            Caller::Nobody => None,
+        }
+    }
+
+    pub fn seen_mail(self, state: &AppState) -> bool {
+        self.row().is_some_and(|(table, id)| state.seen_mail(table, id))
+    }
+
+    /// 接下來會看到信件的內容。記不下來就不能給它看。
+    fn mark_mail(self, state: &AppState) -> Result<(), String> {
+        self.row().map_or(Ok(()), |(table, id)| state.mark_mail(table, id))
+    }
+}
+
 /// 執行工具；MCP 工具走非同步呼叫，內建工具走同步的 `execute`。
-/// `conversation_id` 是哪個對話要用的，背景任務沒有。
-pub async fn execute_async(state: &AppState, name: &str, args: &Value, conversation_id: Option<i64>) -> Result<String, String> {
-    if !name.starts_with("mcp__") && !matches!(name, "search_text" | "search_history" | "read_pdf" | "web_fetch" | "web_search" | "calendar_events" | "hand_over") {
-        return execute(state, name, args);
+pub async fn execute_async(state: &AppState, name: &str, args: &Value, caller: Caller) -> Result<String, String> {
+    if !name.starts_with("mcp__") && !matches!(name, "search_text" | "search_history" | "read_pdf" | "web_fetch" | "web_search" | "calendar_events" | "add_event" | "mail_search" | "mail_read" | "hand_over") {
+        return execute(state, name, args, caller.seen_mail(state));
     }
     check(name, args)?;
     own_file(&state.cfg.data_dir, name, args)?;
@@ -1096,12 +1220,31 @@ pub async fn execute_async(state: &AppState, name: &str, args: &Value, conversat
             let own = std::fs::canonicalize(&state.cfg.data_dir).unwrap_or_default();
             tokio::task::spawn_blocking(move || builtin::search_text(&root, &query, &own)).await.unwrap_or_else(|e| Err(format!("搜尋中斷：{e}")))
         }
-        "search_history" => search_history(&state.db, &text(args, "query"), conversation_id),
+        "search_history" => {
+            let current = if let Caller::Chat(id) = caller { Some(id) } else { None };
+            let (found, mail) = search_history(&state.db, &text(args, "query"), current)?;
+            if mail {
+                caller.mark_mail(state)?;
+            }
+            Ok(found)
+        }
+        "mail_search" | "mail_read" => {
+            caller.mark_mail(state)?;
+            if name == "mail_read" { state.uco.mail_read(&text(args, "id")).await } else { state.uco.mail_search(&text(args, "query")).await.map(|(t, _)| t) }
+        }
+        "add_event" => {
+            let ev = crate::google::NewEvent::parse(args)?;
+            let id = text(args, "calendar_id");
+            if id.is_empty() {
+                return Err("還沒確定要加到哪個日曆".into()); // 一定先經過 request_approval，那裡會填
+            }
+            state.google.add_event(&ev, &id).await.map(|_| format!("已加進行事曆：「{}」，{}，日曆：{}", ev.title, ev.when(), text(args, "calendar")))
+        }
         "web_search" => match &state.cfg.search_url {
             Some(base) => builtin::web_search(base, &text(args, "query")).await,
             None => Err("沒有設定搜尋引擎（LINK_X_SEARCH_URL）".into()),
         },
-        "calendar_events" => state.google.calendar_events(&text(args, "from"), &text(args, "to"), &text(args, "query")).await,
+        "calendar_events" => state.google.calendar_events(&text(args, "from"), &text(args, "to"), &text(args, "query")).await.map(|(t, _)| t),
         "read_pdf" => builtin::read_pdf(&text(args, "path"), int(args, "first_page"), int(args, "last_page")).await,
         "web_fetch" => builtin::web_fetch(&text(args, "url"), state.cfg.fetch_private).await,
         // 使用者按了「處理好了」才會走到這裡：直接把現在的網頁交給模型。
@@ -1143,16 +1286,27 @@ pub struct ChatCall<'a> {
     pub tool_call_id: &'a str,
 }
 
-/// 建立一筆等使用者決定的請求，回傳它的編號。所有需要批准的動作都從這裡進來。
+/// 建立一筆等使用者決定的請求，回傳它的編號和給人看的說明。所有需要批准的動作都從這裡進來。
 /// `call` 只有對話裡提出的請求才有；`task_id` 只有背景任務提出的才有。
-pub fn request_approval(state: &AppState, name: &str, args: &Value, origin: Origin, call: Option<ChatCall>, task_id: Option<i64>) -> Result<i64, String> {
+pub async fn request_approval(state: &AppState, name: &str, args: &Value, origin: Origin, call: Option<ChatCall<'_>>, task_id: Option<i64>) -> Result<(i64, String), String> {
     check(name, args)?;
     own_file(&state.cfg.data_dir, name, args)?;
+    let mut args = args.clone();
+    let mut warning = String::new();
+    if name == "add_event" {
+        // 使用者看到的就是會執行的：先把日曆確定下來（名稱和編號都由這裡填，不用模型給的），順便查有沒有撞期。
+        let (id, calendar) = state.google.writable_calendar(&text(&args, "calendar")).await?;
+        warning = state.google.event_warning(&crate::google::NewEvent::parse(&args)?, &id).await;
+        args["calendar"] = json!(calendar);
+        args["calendar_id"] = json!(id);
+    }
+    let args = &args;
     let sum = summary(name, args);
     let conversation_id = call.as_ref().map(|c| c.conversation_id);
+    let mail = conversation_id.map(Caller::Chat).or(task_id.map(Caller::Task)).unwrap_or(Caller::Nobody).seen_mail(state);
     let id = state.db.insert(
-        "INSERT INTO approvals(tool,summary,args,origin,conversation_id,message_id,tool_call_id,task_id,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![name, sum, args.to_string(), origin.as_str(), conversation_id, call.as_ref().map(|c| c.message_id), call.as_ref().map(|c| c.tool_call_id), task_id, db::now()],
+        "INSERT INTO approvals(tool,summary,args,origin,conversation_id,message_id,tool_call_id,task_id,created_at,mail,warning) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![name, sum, args.to_string(), origin.as_str(), conversation_id, call.as_ref().map(|c| c.message_id), call.as_ref().map(|c| c.tool_call_id), task_id, db::now(), mail, warning],
     )?;
     state.thread_event(conversation_id, json!({"type": "approval", "approval_id": id, "summary": sum, "origin": origin.as_str()}));
     state.notify(json!({"type": "approvals"}));
@@ -1160,7 +1314,7 @@ pub fn request_approval(state: &AppState, name: &str, args: &Value, origin: Orig
         let mcp = state.mcp.clone();
         tokio::spawn(async move { mcp.hold_browser(std::time::Duration::from_secs(HAND_OVER_SECS)).await });
     }
-    Ok(id)
+    Ok((id, sum))
 }
 
 /// 使用者按下「批准一次」「以後都允許」或「拒絕」。
@@ -1173,7 +1327,7 @@ pub async fn decide(state: &AppState, id: i64, decision: &str) -> Result<Value, 
     }
     let row = state
         .db
-        .rows("SELECT tool,summary,args,origin,conversation_id,message_id,tool_call_id FROM approvals WHERE id=?1", [id])?
+        .rows("SELECT tool,summary,args,origin,conversation_id,message_id,tool_call_id,task_id,mail FROM approvals WHERE id=?1", [id])?
         .into_iter()
         .next()
         .ok_or("找不到這個請求")?;
@@ -1182,11 +1336,13 @@ pub async fn decide(state: &AppState, id: i64, decision: &str) -> Result<Value, 
     let args: Value = serde_json::from_str(row["args"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
 
     let allow_always = decision == "approve_always";
-    let to_remember = grants(tool, &args); // 執行前先算好：執行會建出檔案和資料夾，要記的是使用者看到的那些
+    let guarded = row["mail"] != 0 && sends_out(tool, &args);
+    let to_remember = if guarded { Vec::new() } else { grants(tool, &args) }; // 執行前先算好：執行會建出檔案和資料夾，要記的是使用者看到的那些
     let (status, mut result) = if decision == "reject" {
         ("rejected", String::new())
     } else {
-        match execute_async(state, tool, &args, row["conversation_id"].as_i64()).await {
+        let caller = row["conversation_id"].as_i64().map(Caller::Chat).or(row["task_id"].as_i64().map(Caller::Task)).unwrap_or(Caller::Nobody);
+        match execute_async(state, tool, &args, caller).await {
             Ok(r) => ("approved", r),
             Err(e) => ("failed", e),
         }
@@ -1492,20 +1648,20 @@ mod tests {
         add(1, "user", "牙醫很貴");
         add(1, "tool", "牙醫 約診 檔案內容");
         add(1, "user", "100% 確定 Rust");
-        let hit = search_history(&db, "牙醫 約診", None).unwrap();
+        let hit = search_history(&db, "牙醫 約診", None).unwrap().0;
         let lines: Vec<&str> = hit.lines().skip(1).collect();
         assert_eq!(lines.len(), 2, "{hit}"); // 工具結果不算
         assert!(lines[0].contains("「看診」") && lines[0].contains("下週三"), "{hit}"); // 兩個字都中的在前
-        assert!(search_history(&db, "rust", None).unwrap().contains("Rust")); // 不分大小寫
-        assert!(search_history(&db, "50%", None).unwrap().contains("沒有提到")); // % 不是萬用字元
+        assert!(search_history(&db, "rust", None).unwrap().0.contains("Rust")); // 不分大小寫
+        assert!(search_history(&db, "50%", None).unwrap().0.contains("沒有提到")); // % 不是萬用字元
         for _ in 0..5 {
             add(1, "user", "牙醫");
         }
-        assert_eq!(search_history(&db, "牙醫", None).unwrap().lines().skip(1).filter(|l| l.contains("「對話」")).count(), HISTORY_HITS_PER_CONV);
+        assert_eq!(search_history(&db, "牙醫", None).unwrap().0.lines().skip(1).filter(|l| l.contains("「對話」")).count(), HISTORY_HITS_PER_CONV);
         // 正在問的對話：看得到的部分不算，已經濃縮進摘要的才找。
-        assert!(!search_history(&db, "約診", Some(2)).unwrap().contains("「看診」"));
+        assert!(!search_history(&db, "約診", Some(2)).unwrap().0.contains("「看診」"));
         db.exec("UPDATE conversations SET summary_upto=(SELECT MAX(id) FROM messages WHERE conversation_id=2) WHERE id=2", []).unwrap();
-        assert!(search_history(&db, "約診", Some(2)).unwrap().contains("「看診」"));
+        assert!(search_history(&db, "約診", Some(2)).unwrap().0.contains("「看診」"));
         drop(db);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1526,5 +1682,17 @@ mod tests {
         assert!(long.starts_with('頭') && long.ends_with('尾'));
         assert!(long.contains(&format!("省略 5 字，全部共 {} 字", MAX_TOOL_OUTPUT + 5)));
         assert_eq!(long.matches('字').count(), MAX_TOOL_OUTPUT - 2 + 2); // 留下的字，加上說明裡的兩個「字」
+    }
+
+    #[test]
+    fn after_reading_mail_only_local_lookups_skip_the_question() {
+        for name in ["add_reminder", "remember", "start_task", "save_note", "web_search", "add_event", "forget", "mcp__filesystem__write_file", "mcp__chrome__fill", "mcp__chrome__click", "mcp__other__send", "還沒有的工具"] {
+            assert!(sends_out(name, &json!({})), "{name}");
+        }
+        for name in ["mail_read", "calendar_events", "search_history", "mcp__filesystem__read_text_file", "mcp__chrome__take_snapshot"] {
+            assert!(!sends_out(name, &json!({})), "{name}");
+        }
+        assert!(sends_out("mcp__chrome__take_snapshot", &json!({"filePath": "/tmp/x"})));
+        assert!(!sends_out("mcp__chrome__navigate_page", &json!({"url": "https://example.com"}))); // 照網站的權限
     }
 }
