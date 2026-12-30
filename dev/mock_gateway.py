@@ -162,8 +162,8 @@ def decide(body):
         return {"text": "無"}
     if len(text) > 2000:
         return {"text": "收到長訊息"}
-    if "看得到摘要嗎" in text:  # 回報系統提示裡有沒有摘要、這次送來幾則訊息
-        return {"text": f"摘要={'有' if '（測試摘要）' in system else '無'}，訊息數={len(msgs)}"}
+    if "看得到摘要嗎" in text:  # 回報第一則使用者訊息前面有沒有摘要、這次送來幾則訊息
+        return {"text": f"摘要={'有' if '（測試摘要）' in (msgs[1].get('content') or '') and '（測試摘要）' not in system else '無'}，訊息數={len(msgs)}"}
     if "幫我留意" in text:
         return {"calls": [tool_call("add_rule", {"text": "看 " + text.split()[-1] + " 有沒有變"})]}
     if "存做法" in text:

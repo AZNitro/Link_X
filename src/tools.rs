@@ -150,7 +150,7 @@ pub fn specs(state: &AppState, only: &[&str]) -> Value {
             "add_rule",
             "記下一條長期交代：系統會每隔幾小時去看一次，有值得說的才通知使用者。例如「這個網頁有新公告告訴我」「目標一週沒進度提醒我」。只記使用者自己要求的。",
             json!({
-                "text": {"type": "string", "description": "要留意什麼、什麼情況要通知。要看網頁就附完整網址"},
+                "text": {"type": "string", "description": "要留意什麼、什麼情況要通知。要看網頁就附完整網址。只要網頁出現某些字才通知的，在最後加「關鍵字：Rust、Cargo」這樣一段（連常見的別名、英文寫法一起列），系統平常先找這些字，有出現才請你看"},
                 "id": {"type": "integer", "description": "要改掉舊的那一條才填它的編號"}
             }),
             &["text"],

@@ -33,11 +33,12 @@ const OUT_OF_ROUNDS: &str = "（工具次數用完了，以下是目前的結果
 /// 超過就從最舊的丟，丟了之後快取也用不到，所以寧可放寬：10 萬位元組大約 4 萬 token，模型吃得下 13 萬。
 const HISTORY_BUDGET: usize = 100_000;
 /// 還沒摘要的歷史超過這個量，就把較早的部分濃縮成摘要。
-const SUMMARIZE_AT: usize = 30_000;
+/// 不要設太小：每次摘要要 30–70 秒，之後那個對話還得重算一次。
+const SUMMARIZE_AT: usize = 60_000;
 /// 摘要時留下最近這麼多原文不動。
 const KEEP_RECENT: usize = 10_000;
 /// 一次最多拿多少舊對話去摘要（升級前就很長的對話，更早的部分直接略過）。
-const SUMMARY_INPUT_MAX: usize = 40_000;
+const SUMMARY_INPUT_MAX: usize = 100_000;
 
 fn now_line() -> String {
     let now = Local::now();
@@ -177,8 +178,8 @@ fn google_hint(state: &AppState) -> String {
 
 /// 開頭的系統提示。會一直變的東西（時間、目前狀態）不要放進來：閘道只能重用「從頭開始都一樣」的部分，
 /// 前面變一個字，後面整段歷史都要重算。那些放在 `with_status`。
-/// `summary` 是這個對話較早內容的摘要（沒有就是空字串）。
-fn system_prompt(state: &AppState, summary: &str) -> String {
+/// 對話的摘要也不放這裡，放在 `chat_messages`：工具清單排在系統提示後面，這裡一變，連工具清單都要重算。
+fn system_prompt(state: &AppState) -> String {
     format!(
         "你是「{name}」，使用者的個人助理。一律用繁體中文（台灣用語）回答，除非使用者要求別的語言。回答簡短直接，不要客套。\n\n\
          你可以用工具替使用者做事：設定提醒、管理目標、把較長的工作交給背景任務、把內容存成筆記、記住使用者的偏好、\
@@ -205,14 +206,13 @@ fn system_prompt(state: &AppState, summary: &str) -> String {
          - {google}不知道的事就說不知道。\n\
          - 工具成功後用一句話確認結果即可。\n\
          - 最後一則訊息的結尾，系統會附上「{STATUS_MARK}」。那不是使用者說的，也不是工具的結果，需要時參考就好，不用提起或回應它。\n\n\
-         {memories}{rules}{skills}{summary}",
+         {memories}{rules}{skills}",
         name = state.cfg.app_name,
         google = google_hint(state),
         web = web_hint(state),
         memories = memories_block(state),
         rules = rules_block(state),
         skills = skills_block(state),
-        summary = if summary.is_empty() { String::new() } else { format!("\n[這個對話較早的內容摘要]\n{summary}\n") },
     )
 }
 
@@ -225,6 +225,23 @@ fn with_status(mut msgs: Vec<Value>, now: &str, snap: &str) -> Vec<Value> {
         last["content"] = json!(format!("{}\n\n{STATUS_MARK}\n{now}\n{snap}", last["content"].as_str().unwrap_or("")));
     }
     msgs
+}
+
+/// 一個對話要送給模型的訊息：系統提示、摘要（接在第一則使用者訊息前面）、最近的原文。
+fn chat_messages(state: &AppState, conversation_id: i64) -> Result<Vec<Value>, String> {
+    let conv = state.db.rows("SELECT summary,summary_upto FROM conversations WHERE id=?1", [conversation_id])?;
+    let (summary, upto) = conv.first().map(|c| (c["summary"].as_str().unwrap_or(""), c["summary_upto"].as_i64().unwrap_or(0))).unwrap_or(("", 0));
+    let mut recent = history(state, conversation_id, upto);
+    // `history` 保證第一則是使用者訊息。
+    if let Some(first) = recent.first_mut().filter(|_| !summary.is_empty()) {
+        first["content"] = json!(format!(
+            "[系統附註：這個對話較早的內容摘要，不是使用者說的]\n{summary}\n[摘要結束，以下是使用者的訊息]\n\n{}",
+            first["content"].as_str().unwrap_or("")
+        ));
+    }
+    let mut msgs = vec![json!({"role": "system", "content": system_prompt(state)})];
+    msgs.append(&mut recent);
+    Ok(msgs)
 }
 
 /// 從資料庫取出某個對話的最近訊息，整理成模型接受的順序。
@@ -408,20 +425,31 @@ const WARM_FOR_SECS: i64 = 240;
 /// 暖機：先送一次開頭一樣的呼叫（系統提示和工具清單，約 12,000 token），只要一個字，
 /// 讓閘道先算好，使用者真的開口時就不用等。啟動時、使用者點進輸入框時呼叫。
 /// 失敗就算了，正式的呼叫自己會回報錯誤。
-pub async fn warm(state: &AppState) {
+/// 有給對話就連那個對話的歷史一起算。一定要給正在看的那個：閘道（llama.cpp）會拿開頭最像的那一份來改，
+/// 只送空白的開頭，會把正在聊的長對話從快取裡擠掉。
+/// ponytail: 只記最後暖的那一個；暖到一半換對話要等它算完，真的常發生再改成可以取消。
+pub async fn warm(state: &AppState, conversation_id: Option<i64>) {
     // 只暖預設的模型：使用者換成按量計費的雲端模型時，不替他多花錢。
     if state.model() != state.cfg.default_model {
         return;
     }
+    if state.answering.load(Ordering::SeqCst) != 0 {
+        return; // 正在回答，本來就在用
+    }
     let Ok(mut last) = state.warm.try_lock() else { return }; // 已經在暖了
-    if db::now() - *last < WARM_FOR_SECS {
+    let mut msgs = conversation_id.and_then(|id| chat_messages(state, id).ok()).unwrap_or_else(|| vec![json!({"role": "system", "content": system_prompt(state)})]);
+    // 沒有歷史的新對話，只要最近算過任何一個對話，開頭就還在。
+    let warmed = if msgs.len() == 1 { last.1 } else { conversation_id.unwrap_or(0) };
+    if db::now() - last.0 < WARM_FOR_SECS && last.1 == warmed {
         return;
     }
-    let (model, effort) = (state.model(), state.reasoning_effort());
+    msgs.push(json!({"role": "user", "content": "（暖機）"}));
+    // 看過信的對話，歷史裡有信的內容，一樣只給看信的模型。
+    let model = state.model_for(conversation_id.is_some_and(|id| state.seen_mail("conversations", id)));
+    let effort = state.reasoning_effort();
     let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: Some(1) };
-    let msgs = [json!({"role": "system", "content": system_prompt(state, "")}), json!({"role": "user", "content": "（暖機）"})];
     match state.llm.chat(&opts, &msgs, Some(&tools::specs(state, &[])), |_| {}).await {
-        Ok(_) => *last = db::now(),
+        Ok(_) => *last = (db::now(), warmed),
         Err(e) => eprintln!("暖機沒有成功：{}", e.message),
     }
 }
@@ -521,22 +549,35 @@ pub async fn maybe_summarize(state: Arc<AppState>, conversation_id: i64) {
     if !state.summarizing.lock().unwrap_or_else(|e| e.into_inner()).insert(conversation_id) {
         return;
     }
-    if let Err(e) = summarize(&state, conversation_id).await {
-        eprintln!("對話 {conversation_id} 的摘要沒有產生：{e}");
+    // 等使用者停下來再做：摘要和回答同時跑，回答會慢一半。一直沒停就最多等十分鐘。
+    let wait = state.cfg.summary_wait_secs;
+    for _ in 0..40 {
+        let last = state.db.count("SELECT COALESCE(MAX(created_at),0) FROM messages", []).unwrap_or(0);
+        if db::now() - last >= wait && state.answering.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(wait.clamp(1, 15) as u64)).await;
+    }
+    match summarize(&state, conversation_id).await {
+        // 歷史變短了，之前算好的用不到：讓下一次暖機重算，使用者回來時就不用等。
+        Ok(true) => *state.warm.lock().await = (0, 0),
+        Ok(false) => {}
+        Err(e) => eprintln!("對話 {conversation_id} 的摘要沒有產生：{e}"),
     }
     state.summarizing.lock().unwrap_or_else(|e| e.into_inner()).remove(&conversation_id);
 }
 
-async fn summarize(state: &AppState, conversation_id: i64) -> Result<(), String> {
+/// 有寫入新的摘要就回傳 true。
+async fn summarize(state: &AppState, conversation_id: i64) -> Result<bool, String> {
     let conv = state.db.rows("SELECT summary,summary_upto FROM conversations WHERE id=?1", [conversation_id])?;
-    let Some(conv) = conv.first() else { return Ok(()) };
+    let Some(conv) = conv.first() else { return Ok(false) };
     let upto = conv["summary_upto"].as_i64().unwrap_or(0);
     let rows = state.db.rows(
         "SELECT id,role,content,tool_calls FROM messages
          WHERE conversation_id=?1 AND id>?2 AND role IN ('user','assistant','tool') ORDER BY id",
         [conversation_id, upto],
     )?;
-    let Some(cut) = summary_cut(&rows) else { return Ok(()) };
+    let Some(cut) = summary_cut(&rows) else { return Ok(false) };
 
     let mut lines: Vec<String> = Vec::new();
     for r in rows.iter().take_while(|r| r["id"].as_i64().unwrap_or(i64::MAX) <= cut) {
@@ -588,7 +629,7 @@ async fn summarize(state: &AppState, conversation_id: i64) -> Result<(), String>
          AND EXISTS (SELECT 1 FROM messages WHERE id=?3 AND conversation_id=?1)",
         params![conversation_id, summary, cut, upto],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// 對話迴圈：重複呼叫模型、執行工具，直到模型不再要工具。
@@ -623,11 +664,7 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
     // 整輪用同一個時間：「10 分鐘後」是從使用者說話時算起，中途跳一分鐘會讓模型以為自己算錯。
     let now = now_line();
     for _ in 0..MAX_ROUNDS {
-        let conv = state.db.rows("SELECT summary,summary_upto FROM conversations WHERE id=?1", [conversation_id])?;
-        let (summary, upto) = conv.first().map(|c| (c["summary"].as_str().unwrap_or(""), c["summary_upto"].as_i64().unwrap_or(0))).unwrap_or(("", 0));
-        let mut msgs = vec![json!({"role": "system", "content": system_prompt(state, summary)})];
-        msgs.extend(history(state, conversation_id, upto));
-        let msgs = with_status(msgs, &now, &snapshot(state));
+        let msgs = with_status(chat_messages(state, conversation_id)?, &now, &snapshot(state));
         let model = pick_model();
         let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: None };
 
@@ -650,7 +687,7 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
             }
         }
         let reply = reply?;
-        *state.warm.lock().await = db::now();
+        *state.warm.lock().await = (db::now(), conversation_id);
 
         if reply.tool_calls.is_empty() {
             let content = reply.content.trim();
@@ -727,11 +764,7 @@ async fn run_rounds(state: &Arc<AppState>, conversation_id: i64, tx: &UnboundedS
     }
 
     // 次數用完：最後一次只寫答案。前面那句註明由程式加，不靠模型自己承認沒做完。
-    let conv = state.db.rows("SELECT summary,summary_upto FROM conversations WHERE id=?1", [conversation_id])?;
-    let (summary, upto) = conv.first().map(|c| (c["summary"].as_str().unwrap_or(""), c["summary_upto"].as_i64().unwrap_or(0))).unwrap_or(("", 0));
-    let mut msgs = vec![json!({"role": "system", "content": system_prompt(state, summary)})];
-    msgs.extend(history(state, conversation_id, upto));
-    let msgs = with_status(msgs, &now, &snapshot(state));
+    let msgs = with_status(chat_messages(state, conversation_id)?, &now, &snapshot(state));
     let model = pick_model();
     let opts = ChatOpts { model: &model, reasoning_effort: effort.as_deref(), max_tokens: None };
     let _ = tx.send(json!({"type": "delta", "text": OUT_OF_ROUNDS}));
@@ -1092,8 +1125,68 @@ fn nothing_to_say(body: &str) -> bool {
     b.starts_with("沒事") && b.chars().count() <= 10
 }
 
+/// 長期交代裡寫的「關鍵字：Rust、Cargo」。沒寫就是空的，這一條每次都要模型看。
+fn keywords(rule: &str) -> Vec<String> {
+    let Some((_, rest)) = rule.split_once("關鍵字：").or_else(|| rule.split_once("關鍵字:")) else { return Vec::new() };
+    let list = rest.split(['。', '\n', '；', ';']).next().unwrap_or("");
+    list.split(['、', '，', ',']).map(|w| w.trim_matches([' ', '「', '」', '"']).to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
+/// 這一行有沒有這個詞。英文要整個字才算：找 Rust 不會中 trust。
+fn has_word(line: &str, word: &str) -> bool {
+    let line = line.to_lowercase();
+    let ascii = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    line.match_indices(word).any(|(i, _)| {
+        let (before, after) = (line[..i].chars().next_back(), line[i + word.len()..].chars().next());
+        !(ascii(before) && ascii(word.chars().next()) || ascii(after) && ascii(word.chars().next_back()))
+    })
+}
+
+/// 模型完整看過一次時記下的東西：哪一天、當時有哪些交代。
+fn patrol_mark(state: &AppState) -> String {
+    format!("{}\n{}", Local::now().format("%F"), rules_block(state))
+}
+
+/// 不叫模型就能確定沒事：每一條交代都寫了關鍵字，而且上次看過的網頁裡，新增的行都沒有那些字。
+/// 這樣巡視就不會把 GB10 上休眠的模型叫醒。只要有一點不確定（抓不到、要先問、今天還沒完整看過、交代改過）就回 false，照舊交給模型。
+/// 不更新 `pages`：之後模型看到的，仍然是跟它自己上次看的比。
+async fn nothing_new(state: &AppState, id: i64) -> bool {
+    let rules = state.db.rows("SELECT text FROM rules", []).unwrap_or_default();
+    let words: Vec<Vec<String>> = rules.iter().map(|r| keywords(r["text"].as_str().unwrap_or(""))).collect();
+    if words.is_empty() || words.iter().any(Vec::is_empty) || state.db.kv_get("patrol_full") != Some(patrol_mark(state)) {
+        return false;
+    }
+    let words = words.concat();
+    let seen = state.db.rows("SELECT url,text FROM pages WHERE seen_at=(SELECT MAX(seen_at) FROM pages)", []).unwrap_or_default();
+    let caller = Caller::Task(id);
+    for p in &seen {
+        let args = json!({"url": p["url"]});
+        if tools::needs_approval(state, "web_fetch", &args, Origin::Task, false) {
+            return false;
+        }
+        let Ok(page) = tools::execute_async(state, "web_fetch", &args, caller).await else { return false };
+        let page = tools::unclip(state, caller, page);
+        let old: HashSet<&str> = p["text"].as_str().unwrap_or("").lines().collect();
+        if page.lines().any(|l| !old.contains(l) && words.iter().any(|w| has_word(l, w))) {
+            return false;
+        }
+    }
+    !seen.is_empty()
+}
+
 /// 定時巡視。有事才寫進動態；沒事就只記下「看過了」。任務那一列做完就刪，不佔任務清單。
 pub async fn run_patrol(state: &Arc<AppState>, id: i64) {
+    if nothing_new(state, id).await {
+        if state.db.exec("DELETE FROM tasks WHERE id=?1 AND status='running'", [id]).unwrap_or(0) > 0 {
+            let note = "沒事，新的內容裡沒有關鍵字";
+            let _ = state.db.kv_set("patrol_ok", "1");
+            let _ = state.db.kv_set("patrol_note", note);
+            state.notify(json!({"type": "tasks"}));
+            state.notify(json!({"type": "patrol", "note": note}));
+        }
+        return;
+    }
+    let mark = patrol_mark(state); // 開始時的交代；途中改了就不算看過
     let mut before = state.db.rows("SELECT body,created_at,mail FROM feed WHERE kind='patrol' ORDER BY id DESC LIMIT 3", []).unwrap_or_default();
     before.reverse();
     // 前幾次講過信裡的事，這一次一開始就只能用看信的模型。記不下來就不附。
@@ -1129,6 +1222,8 @@ pub async fn run_patrol(state: &Arc<AppState>, id: i64) {
             }
             let _ = state.db.exec("DELETE FROM pages WHERE seen_at<?1", [now - 90 * 86_400]);
             let failed = out.steps.iter().filter(|s| s.starts_with("- ✕")).count();
+            // 有看到網頁、也都抓到了，今天接下來才能由程式先比對。
+            let _ = state.db.kv_set("patrol_full", if failed == 0 && !pages.is_empty() { &mark } else { "" });
             if nothing_to_say(&out.body) {
                 (true, if failed > 0 { format!("沒事，但有 {failed} 個動作沒成功") } else { "沒事".to_string() })
             } else {
@@ -1244,19 +1339,28 @@ mod tests {
     }
 
     #[test]
+    fn rule_keywords_match_whole_words() {
+        assert_eq!(keywords("看 https://a.b 有沒有新文章。關鍵字：Rust、「所有權」, Cargo。有就說"), ["rust", "所有權", "cargo"]);
+        assert!(keywords("目標一週沒進度提醒我").is_empty() && keywords("關鍵字：").is_empty());
+        assert!(has_word("Show HN: A Rust-based editor", "rust") && has_word("用Rust寫的", "rust") && has_word("談所有權的規則", "所有權"));
+        assert!(!has_word("Trust no one", "rust") && !has_word("rusty nails", "rust"));
+        assert!(has_word("Trust in Rust", "rust"));
+    }
+
+    #[test]
     fn summary_keeps_recent_turns_and_cuts_before_a_user_message() {
         let m = |id: i64, role: &str, n: usize| json!({"id": id, "role": role, "content": "x".repeat(n)});
         // 還不夠長：不摘要。
         assert_eq!(summary_cut(&[m(1, "user", 100), m(2, "assistant", 100)]), None);
         // 夠長：留下最近 KEEP_RECENT，留下的部分從使用者訊息（id 5）開始，所以摘要到 id 4。
         let rows = [
-            m(1, "user", 15_000), m(2, "assistant", 15_000),
+            m(1, "user", 30_000), m(2, "assistant", 30_000),
             m(3, "user", 100), m(4, "assistant", 100),
             m(5, "user", 100), m(6, "assistant", 6_000), m(7, "tool", 6_000), m(8, "assistant", 100),
         ];
         assert_eq!(summary_cut(&rows), Some(4));
         // 整段只有一輪（很長的一問一答）：沒有可以切的地方。
-        assert_eq!(summary_cut(&[m(1, "user", 20_000), m(2, "assistant", 20_000)]), None);
+        assert_eq!(summary_cut(&[m(1, "user", 40_000), m(2, "assistant", 40_000)]), None);
     }
 
     #[test]
