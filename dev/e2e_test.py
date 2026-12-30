@@ -3,9 +3,10 @@
 用法：python3 dev/e2e_test.py [link_x 網址] [資料目錄] [假閘道網址]
 link_x 用 LINK_X_GOOGLE_BASE=<假閘道>/google 啟動才會測連接 Google（絕對不要對真的帳號跑）。
 link_x 用 LINK_X_SEARCH_URL=<假閘道>/searx 啟動才會測上網搜尋。
+link_x 要用 LINK_X_SUMMARY_WAIT_SECS=0 啟動，長對話的摘要才會馬上做。
 link_x 用 LINK_X_FETCH_PRIVATE=1 啟動才會測抓網頁（測試網頁在本機的假閘道上）。
 """
-import json, sys, time, urllib.request, urllib.error, os, glob
+import json, re, sys, time, urllib.request, urllib.error, os, glob
 from concurrent.futures import ThreadPoolExecutor
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787"
@@ -366,11 +367,11 @@ s, r = j("POST", "/api/memories", {"text": "長" * 301}); check("記憶：太長
 
 # 20 長對話：較早的內容變成摘要，不是直接丟掉
 conv = j("POST", "/api/conversations")[1]["id"]
-chat("a" * 16000, conv); chat("b" * 16000, conv)
-time.sleep(1.5)
+for c in "abcd": chat(c * 16000, conv)
+time.sleep(3)
 chat("看得到摘要嗎", conv)
 check("長對話：模型拿到摘要，較早的原文不再送出", replies(conv)[-1] == "摘要=有，訊息數=4", replies(conv)[-1])
-check("長對話：畫面上的紀錄都還在", len([x for x in thread(conv) if x["role"] == "user"]) == 3, len(thread(conv)))
+check("長對話：畫面上的紀錄都還在", len([x for x in thread(conv) if x["role"] == "user"]) == 5, len(thread(conv)))
 j("POST", f"/api/conversations/{conv}/clear")
 chat("看得到摘要嗎", conv)
 check("長對話：清除對話後摘要也清掉", replies(conv)[-1].startswith("摘要=無"), replies(conv)[-1])
@@ -626,6 +627,23 @@ else:
     run_patrol()
     f = patrol_feed()
     check("巡視：網頁變了會指出哪一行不同", len(f) == 2 and "多了這些行" in f[0]["body"] and "第二版公告" in f[0]["body"] and "少了這些行" in f[0]["body"], f)
+    # 網頁長到會省略中間時，變在中間也要看得出來
+    def long_news(mid): urllib.request.urlopen(GATEWAY + "/set-news?" + urllib.request.quote("\n".join(["a" * 78 + f"{i:02}" for i in range(99)] + [mid] + ["b" * 78 + f"{i:02}" for i in range(99)])))
+    long_news("第三版"); run_patrol(); long_news("第四版"); run_patrol()
+    f = patrol_feed()
+    check("巡視：很長的網頁變在中間也指得出來", len(f) == 4 and "第四版" in f[0]["body"] and "第三版" in f[0]["body"], [x["body"][:200] for x in f[:2]])
+    # 有寫關鍵字的：這台先比對，新增的行裡沒有那些字就不叫模型
+    def asked(): return len([q for q in json.load(urllib.request.urlopen(GATEWAY + "/requests")) if "定時巡視" in (q["messages"][0].get("content") or "")])
+    def set_news(t): urllib.request.urlopen(GATEWAY + "/set-news?" + urllib.request.quote(t))
+    set_news("舊公告\nTrust 基金"); j("PATCH", f"/api/rules/{rule['id']}", {"text": f"有新文章就說 {GATEWAY}/news 。關鍵字：Rust"})
+    n = asked(); run_patrol(); check("關鍵字巡視：交代剛改過，先讓模型完整看一次", asked() > n, asked() - n)
+    n, k = asked(), len(patrol_feed()); set_news("舊公告\nTrust 基金\n新的 Trusty 文章"); run_patrol()
+    check("關鍵字巡視：網頁變了但沒有關鍵字，不叫模型", asked() == n and len(patrol_feed()) == k and patrol()["note"].startswith("沒事") and not patrol()["running"], (asked() - n, patrol()))
+    set_news("舊公告\nTrust 基金\n用 Rust 重寫"); run_patrol(); f = patrol_feed()
+    check("關鍵字巡視：新的行有關鍵字就叫模型，照樣通知", asked() > n and len(f) == k + 1 and "用 Rust 重寫" in f[0]["body"], (asked() - n, f[:1]))
+    n = asked(); run_patrol(); check("關鍵字巡視：講過的不會再叫一次", asked() == n and len(patrol_feed()) == k + 1, asked() - n)
+    j("PATCH", f"/api/rules/{rule['id']}", {"text": f"公告有變就說 {GATEWAY}/news"})
+    n = asked(); run_patrol(); check("巡視：沒寫關鍵字的還是每次都讓模型看", asked() > n, asked() - n)
     if 8 <= time.localtime().tm_hour < 22:  # 半夜不會自動巡
         n = patrol()["last_at"]
         import sqlite3
@@ -825,11 +843,18 @@ else:
     j("POST", "/api/permissions", {"kind": "web", "scope": host})
     check("看過信：個別允許過的網站照常", ask(f"抓網頁 {GATEWAY}/page", conv) is None)
 
+    conv3 = j("POST", "/api/conversations")[1]["id"]
+    j("POST", "/api/permissions", {"kind": "tool", "scope": "web_search"})
+    ev = chat("呼叫 " + json.dumps([["mail_search", {"query": "in:inbox"}], ["web_search", {"query": "x"}]]), conv3)
+    check("看過信：同一次裡讀信後面的上網搜尋也要先問", [e["type"] for e in ev if e["type"] in ("tool", "approval")] == ["tool", "approval"], ev[:6])
+    for x in pending(): j("POST", f"/api/approvals/{x['id']}/reject")
+    wait_reply(conv3, 1)
+
     # 信的內容繞別的路出去：舊對話搜尋、對話摘要、背景任務、定期任務的上一次成果、每日摘要、巡視
     n0 = len(sent()); chat("找舊對話 期末報告", conv2)
     check("繞路：從舊對話翻到信的內容，也改用 muse", "海豚" in replies(conv2)[-1] and [q["model"] for q in sent()[n0:]] == ["claude-test", "muse-glimmer-1.5"], [q["model"] for q in sent()[n0:]])
     for i in range(4): chat("長" * 6000, conv)
-    for _ in range(40):
+    for _ in range(60):
         summ = [q for q in sent() if "濃縮成摘要" in q["messages"][0]["content"] and "海豚" in q["messages"][-1]["content"]]
         if summ: break
         time.sleep(0.25)
@@ -877,6 +902,34 @@ else:
     check(f"信的內容沒有送給別的模型（查了 {len(cloud)} 次雲端呼叫）", len(cloud) >= 8 and not leaks, leaks)
     j("PUT", "/api/settings", {"model": "muse-glimmer-1.5"})
 
+# 38 查詢一起跑、太長的結果省略中間
+def calls(conv, *items): return chat("呼叫 " + json.dumps(items, ensure_ascii=False), conv)
+j("POST", "/api/permissions", {"kind": "web", "scope": "*"})
+conv = j("POST", "/api/conversations")[1]["id"]
+t0 = time.time()
+calls(conv, *[["web_fetch", {"url": f"{GATEWAY}/slow?p{i}"}] for i in range(4)])
+r = replies(conv)[-1]
+if "內部網路" in r:
+    print("略過 查詢一起跑（要用 LINK_X_FETCH_PRIVATE=1 啟動）")
+else:
+    took, most = time.time() - t0, json.load(urllib.request.urlopen(GATEWAY + "/slow-max"))
+    check("一起跑：四個網頁同時抓，結果照原本的順序", most >= 2 and took < 2.8 and [r.index(f"slow?p{i}") for i in range(4)] == sorted(r.index(f"slow?p{i}") for i in range(4)), (most, took, r))
+    ev = calls(conv, ["web_fetch", {"url": f"{GATEWAY}/slow?q1"}], ["add_goal", {"title": "一起跑"}], ["save_note", {"title": "t", "content": "c"}], ["web_fetch", {"url": f"{GATEWAY}/slow?q2"}])
+    order = [e.get("summary", "") for e in ev if e["type"] in ("tool", "approval")]
+    check("一起跑：會改東西的照順序，要批准的照樣先問", len(order) == 4 and "q1" in order[0] and "一起跑" in order[1] and "筆記" in order[2] and "q2" in order[3] and [e["type"] for e in ev if e["type"] in ("tool", "approval")][2] == "approval", order)
+    for x in pending(): j("POST", f"/api/approvals/{x['id']}/reject")
+    urllib.request.urlopen(GATEWAY + "/set-news?" + urllib.request.quote("頭" + "x" * 9500 + "中間的密碼" + "y" * 9500 + "尾"))
+    conv = j("POST", "/api/conversations")[1]["id"]
+    chat(f"抓網頁 {GATEWAY}/news", conv); r = replies(conv)[-1]
+    m = re.search(r"read_more 的 id：(\w+)", r)
+    check("太長的結果：省略中間，留頭尾和拿全文的方法", m and "密碼" not in r and "頭" in r and r.endswith("尾") and len(r) < 13_000, (len(r), r[-200:]))
+    mid = m.group(1)
+    calls(conv, ["read_more", {"id": mid}], ["read_more", {"id": mid, "query": "密碼"}]); r = replies(conv)[-1]
+    check("太長的結果：接著讀和找字都拿得到中間", r.count("中間的密碼") == 2, r[:200])
+    other = j("POST", "/api/conversations")[1]["id"]
+    calls(other, ["read_more", {"id": mid}])
+    check("太長的結果：別的對話拿不到", "不在了" in replies(other)[-1], replies(other)[-1][:200])
+
 # 暖機：啟動時先送一次，開頭要跟真正的對話一字不差（不然閘道的快取用不到），剛用過就不再送
 def gateway_requests(): return json.load(urllib.request.urlopen(GATEWAY + "/requests"))
 reqs = gateway_requests()
@@ -885,6 +938,13 @@ chats = [q for q in reqs if q.get("tools") and "max_tokens" not in q]
 check("暖機：啟動時送一次，開頭和第一次對話完全一樣", len(warm) == 1 and reqs[0] is warm[0] and warm[0]["tools"] == chats[0]["tools"] and warm[0]["messages"][0] == chats[0]["messages"][0], [q["messages"][0]["content"][-300:] for q in (warm + chats)[:2]])
 s, r = j("POST", "/api/warm"); time.sleep(0.5)
 check("暖機：剛用過就不再送", s == 200 and len(gateway_requests()) == len(reqs), (s, r))
+a, b = (j("POST", "/api/conversations")[1]["id"] for _ in "ab")
+chat("甲對話的內容", a); chat("乙對話的內容", b); n0 = len(gateway_requests())
+j("POST", f"/api/warm?conversation_id={b}"); time.sleep(0.5)
+check("暖機：正在看的對話剛聊過就不再送", len(gateway_requests()) == n0, len(gateway_requests()) - n0)
+j("POST", f"/api/warm?conversation_id={a}"); time.sleep(0.5)
+sent_now = gateway_requests()[n0:]
+check("暖機：換到別的對話，連它的歷史一起算", len(sent_now) == 1 and sent_now[0].get("max_tokens") == 1 and "甲對話的內容" in sent_now[0]["messages"][1]["content"] and sent_now[0]["messages"][0] == gateway_requests()[n0 - 1]["messages"][0], sent_now)
 
 print("\n" + ("全部通過" if not fails else f"{len(fails)} 項失敗：" + "、".join(fails)))
 sys.exit(1 if fails else 0)

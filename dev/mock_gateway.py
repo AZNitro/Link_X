@@ -162,8 +162,8 @@ def decide(body):
         return {"text": "無"}
     if len(text) > 2000:
         return {"text": "收到長訊息"}
-    if "看得到摘要嗎" in text:  # 回報系統提示裡有沒有摘要、這次送來幾則訊息
-        return {"text": f"摘要={'有' if '（測試摘要）' in system else '無'}，訊息數={len(msgs)}"}
+    if "看得到摘要嗎" in text:  # 回報第一則使用者訊息前面有沒有摘要、這次送來幾則訊息
+        return {"text": f"摘要={'有' if '（測試摘要）' in (msgs[1].get('content') or '') and '（測試摘要）' not in system else '無'}，訊息數={len(msgs)}"}
     if "幫我留意" in text:
         return {"calls": [tool_call("add_rule", {"text": "看 " + text.split()[-1] + " 有沒有變"})]}
     if "存做法" in text:
@@ -186,6 +186,8 @@ def decide(body):
     if "看行程" in text:  # 看行程 [關鍵字]
         if "calendar_events" not in tools: return {"text": "沒有行事曆工具"}
         return {"calls": [tool_call("calendar_events", {"query": " ".join(text.split()[1:])})]}
+    if text.startswith("呼叫 "):  # 呼叫 [[工具, 參數], …]：同一次要好幾個工具
+        return {"calls": [tool_call(n, a) for n, a in json.loads(text[3:])]}
     if "看信" in text:  # 看信 [條件]
         if "mail_search" not in tools: return {"text": "沒有信箱工具"}
         return {"calls": [tool_call("mail_search", {"query": " ".join(text.split()[1:]) or "in:inbox"})]}
@@ -261,6 +263,13 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
+        if self.path.startswith("/slow?"):  # 慢的網頁，順便記下最多幾個同時在抓
+            state["slow_now"] = state.get("slow_now", 0) + 1
+            state["slow_max"] = max(state.get("slow_max", 0), state["slow_now"])
+            time.sleep(0.8)
+            state["slow_now"] -= 1
+            return self._json(200, {"page": self.path.split("?", 1)[1]})
+        if self.path == "/slow-max": return self._json(200, state.get("slow_max", 0))
         if self.path.startswith("/set-news?"):  # 測試用：改掉 /news 的內容
             state["page"] = urllib.parse.unquote(self.path.split("?", 1)[1])
             return self._json(200, {})

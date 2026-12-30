@@ -879,7 +879,15 @@ async function init() {
 
   // 對話
   const input = $('input');
-  input.addEventListener('focus', () => api('POST', '/api/warm').catch(() => {})); // 打字的時候模型先準備，剛用過的話伺服器會略過
+  const warm = () => api('POST', `/api/warm?conversation_id=${S.convId}`).catch(() => {});
+  input.addEventListener('focus', warm); // 打字的時候模型先準備，剛用過的話伺服器會略過
+  // 頁面有人在看時也保持準備好，不等到點輸入框。每分鐘問一次，要不要真的送由伺服器決定（剛用過就略過）。
+  // 切到別的分頁、或 30 分鐘沒動就停。
+  let touched = Date.now();
+  const keepWarm = () => { if (!document.hidden && Date.now() - touched < 30 * 60e3) warm(); };
+  for (const e of ['pointerdown', 'pointermove', 'keydown', 'wheel']) addEventListener(e, () => { touched = Date.now(); }, { passive: true });
+  document.addEventListener('visibilitychange', () => { touched = Date.now(); keepWarm(); });
+  keepWarm(); setInterval(keepWarm, 60000);
   input.addEventListener('input', autosize);
   input.addEventListener('keydown', (e) => {
     // 注音、倉頡選字時的 Enter 不能送出；觸控裝置的 Enter 當換行

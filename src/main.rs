@@ -36,6 +36,8 @@ pub struct Config {
     pub search_url: Option<String>,
     /// 手機通知送到哪個 ntfy 伺服器。
     pub ntfy_url: String,
+    /// 安靜這麼多秒之後才做對話摘要。
+    pub summary_wait_secs: i64,
     /// 等批准的事放多久沒人理，才通知手機（秒）。
     pub push_wait_secs: i64,
 }
@@ -57,8 +59,10 @@ pub struct AppState {
     /// 正在回答的對話編號，0 是沒有。前端靠它顯示「思考中」（批准之後的接續沒有串流可看）。
     /// 有 `chat_lock` 擋著，同時最多一個。
     pub answering: std::sync::atomic::AtomicI64,
-    /// 閘道最近一次算過對話開頭的時間；正在暖機時鎖著（見 `agent::warm`）。
-    pub warm: tokio::sync::Mutex<i64>,
+    /// 閘道最近一次算過對話開頭的時間，和那是哪個對話（0 是還沒有歷史的）；正在暖機時鎖著（見 `agent::warm`）。
+    pub warm: tokio::sync::Mutex<(i64, i64)>,
+    /// 太長而被省略過的工具結果全文，給 `read_more` 拿（見 `tools::clip`）。
+    pub cut: std::sync::Mutex<std::collections::VecDeque<tools::Cut>>,
     /// 還沒結束的背景任務（編號和中止把手），取消時用來真的停下它。停下來等批准的也在裡面。
     pub running_tasks: std::sync::Mutex<std::collections::HashMap<i64, tokio::task::AbortHandle>>,
     /// 正在產生摘要的對話，避免同一個對話同時摘要兩次。
@@ -212,6 +216,7 @@ async fn main() {
             fetch_private: env("LINK_X_FETCH_PRIVATE").is_some_and(|v| v == "1"),
             search_url: env("LINK_X_SEARCH_URL"),
             ntfy_url: env("LINK_X_NTFY_URL").unwrap_or_else(|| "https://ntfy.sh".into()),
+            summary_wait_secs: env("LINK_X_SUMMARY_WAIT_SECS").and_then(|v| v.parse().ok()).unwrap_or(90),
             push_wait_secs: env("LINK_X_PUSH_WAIT_SECS").and_then(|v| v.parse().ok()).unwrap_or(60),
         },
         db,
@@ -223,13 +228,14 @@ async fn main() {
         chat_lock: tokio::sync::Mutex::new(()),
         answering: Default::default(),
         warm: Default::default(),
+        cut: Default::default(),
         running_tasks: Default::default(),
         summarizing: Default::default(),
     });
 
     tokio::spawn(sched::run(state.clone()));
     let st = state.clone();
-    tokio::spawn(async move { agent::warm(&st).await });
+    tokio::spawn(async move { agent::warm(&st, None).await });
 
     let app = api::router(state.clone());
     let listener = tokio::net::TcpListener::bind(bind).await.unwrap_or_else(|e| {

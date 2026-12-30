@@ -250,8 +250,9 @@ async fn settings_put(State(state): St, Json(body): Json<Value>) -> ApiResult {
 }
 
 /// 使用者點進輸入框，可能要開口了：在背景先暖機，不讓畫面等。
-async fn warm(State(state): St) -> ApiResult {
-    tokio::spawn(async move { crate::agent::warm(&state).await });
+async fn warm(State(state): St, Query(q): Query<std::collections::HashMap<String, String>>) -> ApiResult {
+    let id = q.get("conversation_id").and_then(|v| v.parse().ok());
+    tokio::spawn(async move { crate::agent::warm(&state, id).await });
     Ok(Json(json!({})))
 }
 
