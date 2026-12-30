@@ -551,12 +551,21 @@ pub async fn maybe_summarize(state: Arc<AppState>, conversation_id: i64) {
     }
     // 等使用者停下來再做：摘要和回答同時跑，回答會慢一半。一直沒停就最多等十分鐘。
     let wait = state.cfg.summary_wait_secs;
-    for _ in 0..40 {
+    for _ in 0..120 {
         let last = state.db.count("SELECT COALESCE(MAX(created_at),0) FROM messages", []).unwrap_or(0);
         if db::now() - last >= wait && state.answering.load(Ordering::SeqCst) == 0 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(wait.clamp(1, 15) as u64)).await;
+        // 快到 `HISTORY_BUDGET` 了就不等：超過的部分會直接丟掉，要趕在那之前寫進摘要。
+        let size = state.db.count(
+            "SELECT COALESCE(SUM(LENGTH(CAST(m.content AS BLOB))+LENGTH(CAST(COALESCE(m.tool_calls,'') AS BLOB))),0)
+             FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.id=?1 AND m.id>c.summary_upto AND m.role IN ('user','assistant','tool')",
+            [conversation_id],
+        );
+        if size.unwrap_or(0) > HISTORY_BUDGET as i64 * 3 / 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(wait.clamp(1, 5) as u64)).await;
     }
     match summarize(&state, conversation_id).await {
         // 歷史變短了，之前算好的用不到：讓下一次暖機重算，使用者回來時就不用等。
